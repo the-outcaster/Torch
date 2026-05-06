@@ -121,8 +121,10 @@ ExportResult SSB64::RelocCodeExporter::Export(std::ostream& write,
 static constexpr uint8_t  kUcodeF3DEX2     = 4;
 static constexpr uint8_t  kGBI_VTX         = 0x01;
 static constexpr uint8_t  kGBI_SETTIMG     = 0xFD;
+static constexpr uint8_t  kGBI_DL          = 0xDE;
 static constexpr uint8_t  kGBI_VTX_OTR     = 0x32;  // G_VTX_OTR_HASH
 static constexpr uint8_t  kGBI_SETTIMG_OTR = 0x20;  // G_SETTIMG_OTR_HASH
+static constexpr uint8_t  kGBI_DL_OTR      = 0x31;  // G_DL_OTR_HASH
 static constexpr uint8_t  kFileSegmentId   = 0x0E;
 
 static inline uint32_t LoadU32LE(const uint8_t* p) {
@@ -151,11 +153,14 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
     // bundle has well under 100 sub-resources of each kind.
     std::vector<const SSB64::SubResourceRegion*> vtxSubs;
     std::vector<const SSB64::SubResourceRegion*> texSubs;
+    std::vector<const SSB64::SubResourceRegion*> dlSubs;
     for (const auto& sub : subResources) {
         if (sub.Kind == SSB64::SubResourceKind::Vertex) vtxSubs.push_back(&sub);
         else if (sub.Kind == SSB64::SubResourceKind::TextureBytes ||
                  sub.Kind == SSB64::SubResourceKind::TextureU16) {
             texSubs.push_back(&sub);
+        } else if (sub.Kind == SSB64::SubResourceKind::DisplayList) {
+            dlSubs.push_back(&sub);
         }
     }
     auto findVtxSub = [&](uint32_t targetOff) -> const SSB64::SubResourceRegion* {
@@ -171,6 +176,15 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
             if (targetOff >= sub->Offset && targetOff < sub->Offset + sub->Size) {
                 return sub;
             }
+        }
+        return nullptr;
+    };
+    auto findDLSub = [&](uint32_t targetOff) -> const SSB64::SubResourceRegion* {
+        // DL sub-resources start exactly at the DL root offset; only an
+        // exact match resolves. Sub-DL targets that fall mid-existing-DL
+        // don't get rewritten (rare and dangerous to retarget).
+        for (const auto* sub : dlSubs) {
+            if (targetOff == sub->Offset) return sub;
         }
         return nullptr;
     };
@@ -237,6 +251,28 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
                     AppendU32LE(rewritten, static_cast<uint32_t>(hash >> 32));
                     AppendU32LE(rewritten, static_cast<uint32_t>(hash & 0xFFFFFFFFu));
                     rewrote = true;
+                }
+            }
+        } else if (opcode == kGBI_DL) {
+            // Rewrite only the push variant (call). The branch variant
+            // (G_BRANCH_LIST, no-push bit set) hits an assert(0) in the LUS
+            // interpreter's G_DL_OTR_HASH handler — leave those verbatim.
+            uint32_t pushFlag = (w0 >> 16) & 0x1u;
+            if (pushFlag == 0) {
+                if (auto target = resolveTarget()) {
+                    if (auto sub = findDLSub(*target)) {
+                        uint32_t newW0 = static_cast<uint32_t>(kGBI_DL_OTR) << 24;
+                        uint32_t newW1 = 0;  // sub-DL starts at offset 0 of resource
+
+                        std::string fullPath = bundlePath + "/" + sub->Path;
+                        uint64_t hash = CRC64(fullPath.c_str());
+
+                        AppendU32LE(rewritten, newW0);
+                        AppendU32LE(rewritten, newW1);
+                        AppendU32LE(rewritten, static_cast<uint32_t>(hash >> 32));
+                        AppendU32LE(rewritten, static_cast<uint32_t>(hash & 0xFFFFFFFFu));
+                        rewrote = true;
+                    }
                 }
             }
         }
@@ -575,6 +611,59 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
                 internSlots, externSlots);
             for (auto& e : figExtents) {
                 canonicalExtents.push_back(e);
+            }
+        }
+    }
+
+    // --- Phase 1c-4 sub-DL discovery ---
+    // Top-level DL roots came from chain entries (chain walker). Their cmd
+    // streams may call sub-DLs via in-DL `G_DL seg=0x0E offset` references —
+    // pass-2 G_DL detection was disabled for being too noisy in isolation,
+    // but BFS-ing through known DL roots gives unambiguous context: any
+    // G_DL inside a real DL is itself a real sub-DL. Keep walking until no
+    // new targets surface, then merge the discovered sub-DLs into
+    // canonicalExtents so dedupe + sub-resource emission picks them up.
+    {
+        std::set<uint32_t> known;
+        std::vector<SSB64::CanonicalExtent> queue;
+        for (const auto& e : canonicalExtents) {
+            if (e.type == SSB64::CanonicalExtentType::DisplayList) {
+                if (known.insert(e.offset).second) queue.push_back(e);
+            }
+        }
+        while (!queue.empty()) {
+            auto cur = queue.back(); queue.pop_back();
+            if (cur.offset >= decompressed.size()) continue;
+            size_t end = std::min<size_t>(decompressed.size(),
+                                            (size_t)cur.offset + cur.size);
+            for (size_t off = cur.offset; off + 8 <= end; off += 8) {
+                uint32_t w0 = (uint32_t)decompressed[off]
+                            | ((uint32_t)decompressed[off+1] << 8)
+                            | ((uint32_t)decompressed[off+2] << 16)
+                            | ((uint32_t)decompressed[off+3] << 24);
+                uint32_t w1 = (uint32_t)decompressed[off+4]
+                            | ((uint32_t)decompressed[off+5] << 8)
+                            | ((uint32_t)decompressed[off+6] << 16)
+                            | ((uint32_t)decompressed[off+7] << 24);
+                uint8_t op = (uint8_t)(w0 >> 24);
+                if (op == 0xDE) {  // G_DL
+                    if (((w1 >> 24) & 0xFFu) == 0x0Eu) {
+                        uint32_t target = w1 & 0x00FFFFFFu;
+                        if (target < decompressed.size() &&
+                            known.insert(target).second) {
+                            size_t dlSize = SSB64::WalkDLLength(
+                                decompressed.data(), decompressed.size(), target);
+                            if (dlSize > 0) {
+                                SSB64::CanonicalExtent ce{
+                                    target, (uint32_t)dlSize,
+                                    SSB64::CanonicalExtentType::DisplayList};
+                                canonicalExtents.push_back(ce);
+                                queue.push_back(ce);
+                            }
+                        }
+                    }
+                }
+                if (op == 0xDF) break;  // G_ENDDL
             }
         }
     }

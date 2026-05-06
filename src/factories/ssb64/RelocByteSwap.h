@@ -101,4 +101,10 @@ std::vector<CanonicalExtent> RelocFigatreeHalfswap(
 //   path = e.g. "reloc_animations/FTMarioAnimWait", "reloc_scene/SCExplainMain".
 bool RelocIsFigatreeBundle(const std::string& path);
 
+// Walk an F3DEX2 display-list cmd stream from `startOffset` until G_ENDDL or
+// out-of-bounds (capped at 64 KB). Returns 0 if no terminator is found within
+// the cap; otherwise the byte length of the DL including the G_ENDDL command.
+// Used by Phase 1c-4's sub-DL discovery to size carved-out DL sub-resources.
+size_t WalkDLLength(const uint8_t* data, size_t fileSize, uint32_t startOffset);
+
 } // namespace SSB64

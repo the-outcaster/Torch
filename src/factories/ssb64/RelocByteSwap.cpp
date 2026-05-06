@@ -42,7 +42,10 @@ void Pass1SwapU32(uint8_t* data, size_t size) {
 
 // Walk a display-list byte stream starting at `startOffset` until G_ENDDL.
 // Returns 0 if no terminator was found within the file or within a sane cap;
-// otherwise the byte length of the DL including the G_ENDDL command.
+// otherwise the byte length of the DL including the G_ENDDL command. Used
+// both by Pass-2 and the chain walker (anon-namespace callers below) and
+// re-exposed as `SSB64::WalkDLLength` at the bottom of the file for
+// RelocFactory's Phase 1c-4 sub-DL discovery.
 size_t WalkDLLength(const uint8_t* data, size_t fileSize, uint32_t startOffset) {
     constexpr size_t kMaxScan = 64 * 1024;  // upper bound to avoid runaway
     size_t offset = startOffset;
@@ -602,6 +605,27 @@ bool RelocIsFigatreeBundle(const std::string& path) {
     return startsWith(path, kAnimPrefix) ||
            startsWith(path, kSubmotionPref) ||
            path == kExplainMain;
+}
+
+// Public WalkDLLength used by RelocFactory's Phase 1c-4 sub-DL discovery.
+// Body duplicates the anonymous-namespace `WalkDLLength` above to avoid
+// namespace-visibility gymnastics — the function is small and changes
+// rarely. If you tweak the cap or terminator detection, mirror it above.
+size_t WalkDLLength(const uint8_t* data, size_t fileSize, uint32_t startOffset) {
+    constexpr size_t kMaxScan = 64 * 1024;
+    constexpr uint8_t kEndDl   = 0xDF;  // F3DEX2 G_ENDDL
+    size_t offset = startOffset;
+    size_t scanned = 0;
+    while (offset + 8 <= fileSize && scanned < kMaxScan) {
+        uint32_t w0 = *reinterpret_cast<const uint32_t*>(data + offset);
+        uint8_t opcode = (w0 >> 24) & 0xFF;
+        offset += 8;
+        scanned += 8;
+        if (opcode == kEndDl) {
+            return offset - startOffset;
+        }
+    }
+    return 0;
 }
 
 } // namespace SSB64
