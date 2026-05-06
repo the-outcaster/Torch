@@ -103,6 +103,42 @@ ExportResult SSB64::RelocCodeExporter::Export(std::ostream& write,
 //  Binary exporter (writes into .o2r archive)
 // ----------------------------------------------------------------------------
 
+// Emit one Fast::DisplayList sub-resource directly into the current archive.
+// The LUS DisplayListFactory binary format is:
+//   <0x40-byte OTR header (DisplayList, version 0)>
+//   u8   ucode  (UcodeHandlers — ssb64 uses 4 = ucode_f3dex2)
+//   pad  to next 8-byte boundary
+//   repeat: 8-byte cmds (w0,w1) until G_ENDDL
+//
+// Phase 1c-1: cmd bytes are copied verbatim from the canonical-LE blob —
+// no OTR-style hash expansion (G_VTX_OTR_HASH / G_SETTIMG_OTR_HASH / etc).
+// That means the resulting DLs reference vertex / texture data through
+// the same chain-token addresses the main blob does, not through the
+// Vtx/Tex sub-resources from 1a/1b. Useful as a metadata anchor; full
+// modder override of mesh data still requires the Phase 1c-2/-3/-4
+// passes that rewrite per-cmd targets to segment-0x06 paths.
+static constexpr uint8_t kUcodeF3DEX2 = 4;
+
+static void WriteDisplayListSubResource(const std::string& archivePath,
+                                         const uint8_t* dlBytes,
+                                         uint32_t dlSize) {
+    LUS::BinaryWriter w;
+    BaseExporter::WriteHeader(w, Torch::ResourceType::DisplayList, /*version=*/0);
+
+    w.Write((int8_t)kUcodeF3DEX2);
+    while (w.GetBaseAddress() % 8 != 0) {
+        w.Write((int8_t)0);
+    }
+    w.Write((char*)dlBytes, dlSize);
+
+    std::ostringstream stream;
+    w.Finish(stream);
+    auto str = stream.str();
+    Companion::Instance->GetCurrentWrapper()->AddFile(
+        archivePath,
+        std::vector<char>(str.begin(), str.end()));
+}
+
 // Emit one Fast::Texture sub-resource directly into the current archive.
 // Mirrors the v0 binary format ResourceFactoryBinaryTextureV0::ReadResource
 // expects:
@@ -258,7 +294,10 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
         case SSB64::SubResourceKind::TextureU16:
             WriteTextureSubResource(archivePath, subData, sub.Size, /*isU16=*/true);
             break;
-        // Future: DisplayList, Matrix
+        case SSB64::SubResourceKind::DisplayList:
+            WriteDisplayListSubResource(archivePath, subData, sub.Size);
+            break;
+        // Future: Matrix
         }
     }
 
@@ -438,6 +477,28 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
                 ? SSB64::SubResourceKind::TextureU16
                 : SSB64::SubResourceKind::TextureBytes;
             sub.Path = "tex_" + std::to_string(texIdx++);
+            subResources.push_back(sub);
+        }
+
+        // Phase 1c-1 — DisplayList. DL extents come from segment-0x0E G_DL
+        // refs in stored DLs (pass-2) plus chain entries whose preceding
+        // cmd is G_DL (chain walker). Dedupe by offset; the longer extent
+        // wins (a DL might be reached via a SHORTER prefix and a longer
+        // path through G_BRANCH_LIST — keep the maximum so the sub-resource
+        // covers the full reachable cmd stream).
+        std::map<uint32_t, uint32_t> uniqueDL;
+        for (const auto& e : canonicalExtents) {
+            if (e.type != SSB64::CanonicalExtentType::DisplayList) continue;
+            auto& slot = uniqueDL[e.offset];
+            if (e.size > slot) slot = e.size;
+        }
+        size_t dlIdx = 0;
+        for (const auto& kv : uniqueDL) {
+            SSB64::SubResourceRegion sub;
+            sub.Offset = kv.first;
+            sub.Size = kv.second;
+            sub.Kind = SSB64::SubResourceKind::DisplayList;
+            sub.Path = "dlist_" + std::to_string(dlIdx++);
             subResources.push_back(sub);
         }
     }

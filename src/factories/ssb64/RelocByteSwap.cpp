@@ -8,6 +8,8 @@ namespace SSB64 {
 // F3DEX2 GBI opcodes (mirrors port/bridge/lbreloc_byteswap.cpp:642-647)
 namespace {
 constexpr uint8_t GBI_VTX        = 0x01;
+constexpr uint8_t GBI_DL         = 0xDE;
+constexpr uint8_t GBI_ENDDL      = 0xDF;
 constexpr uint8_t GBI_SETTIMG    = 0xFD;
 constexpr uint8_t GBI_LOADBLOCK  = 0xF3;
 constexpr uint8_t GBI_LOADTLUT   = 0xF0;
@@ -36,6 +38,25 @@ void Pass1SwapU32(uint8_t* data, size_t size) {
     for (size_t i = 0; i < count; i++) {
         words[i] = bswap32(words[i]);
     }
+}
+
+// Walk a display-list byte stream starting at `startOffset` until G_ENDDL.
+// Returns 0 if no terminator was found within the file or within a sane cap;
+// otherwise the byte length of the DL including the G_ENDDL command.
+size_t WalkDLLength(const uint8_t* data, size_t fileSize, uint32_t startOffset) {
+    constexpr size_t kMaxScan = 64 * 1024;  // upper bound to avoid runaway
+    size_t offset = startOffset;
+    size_t scanned = 0;
+    while (offset + 8 <= fileSize && scanned < kMaxScan) {
+        uint32_t w0 = *reinterpret_cast<const uint32_t*>(data + offset);
+        uint8_t opcode = (w0 >> 24) & 0xFF;
+        offset += 8;
+        scanned += 8;
+        if (opcode == GBI_ENDDL) {
+            return offset - startOffset;
+        }
+    }
+    return 0;
 }
 
 void ScanDisplayLists(const uint32_t* words, size_t numWords, size_t fileSize,
@@ -140,6 +161,17 @@ void ScanDisplayLists(const uint32_t* words, size_t numWords, size_t fileSize,
             hasPendingTex = false;
             break;
         }
+
+        // G_DL pass-2 detection is intentionally absent: scan_display_lists
+        // iterates the entire file as if every 8-byte-aligned u32-pair were
+        // a cmd, with no notion of "currently inside a real DL". Random
+        // struct data with 0xDE in the opcode byte and 0x0E in the seg byte
+        // produces a false positive that walks until any later byte happens
+        // to land 0xDF in the high position — easily 8 KB+ of bogus DL,
+        // overlapping vertex arrays. The chain walker's G_DL handling is
+        // strict enough to catch real DL roots; sub-DLs reached via in-DL
+        // segment-0x0E G_DL cmds get sub-resources via Phase 1c-2/-3+
+        // command rewriting that already has the parent DL's context.
 
         default:
             break;
@@ -361,6 +393,57 @@ bool ChainFixupVertex(uint8_t* fileBase, size_t fileSize,
     return true;
 }
 
+// Top-level DL roots get reached via chain entries whose preceding cmd is
+// G_DL — record the target byte range so RelocFactory can emit a Fast::
+// DisplayList sub-resource. No per-byte fixup is applied (DL cmds are
+// u32-correct after pass-1); the extent is purely a marker.
+//
+// Strict validation: G_DL F3DEX2 is `0xDE 0xPP 0x00 0x00 <w1>` where PP is
+// 0 (call) or G_DL_NO_PUSH=0x01 (branch). Reject anything with reserved-bit
+// noise so random struct words don't synthesize fake DL roots that
+// WalkDLLength then walks into other arrays.
+bool ChainRecordDL(uint8_t* fileBase, size_t fileSize,
+                   uint32_t targetByteOff, uint32_t w0,
+                   ChainFixupCtx& ctx) {
+    if (static_cast<size_t>(targetByteOff) >= fileSize) return false;
+    // w0 must be exactly G_DL with optional push-flag bit; all other bits
+    // zero. Anything else is a false positive — bytes that happen to start
+    // with 0xDE.
+    if ((w0 & 0x00FEFFFFu) != 0) return false;
+
+    // The target offset itself should hold a plausible DL cmd: high byte of
+    // its w0 must be a known F3DEX2 opcode. Cheap content sanity check that
+    // catches false positives where the chain target lands in vertex / pad
+    // bytes whose first u32 doesn't look like a cmd.
+    uint32_t firstWord = *reinterpret_cast<const uint32_t*>(fileBase + targetByteOff);
+    uint8_t  firstOp   = static_cast<uint8_t>(firstWord >> 24);
+    static constexpr uint8_t kKnownOpcodes[] = {
+        0x00,        // G_NOOP
+        GBI_VTX,     // 0x01 G_VTX (F3DEX2)
+        0x03,        // G_MOVEMEM
+        0x05, 0x06,  // G_TRI1, G_QUAD
+        0xD7, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC, 0xDD,
+        GBI_DL,      // 0xDE
+        GBI_ENDDL,   // 0xDF
+        0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9,
+        0xEB, 0xEC, 0xED, 0xEE, 0xEF, GBI_LOADTLUT, 0xF1,
+        0xF2, GBI_LOADBLOCK, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8,
+        0xF9, 0xFA, 0xFB, 0xFC, GBI_SETTIMG, 0xFE, 0xFF,
+    };
+    bool opcodeOk = false;
+    for (uint8_t k : kKnownOpcodes) {
+        if (firstOp == k) { opcodeOk = true; break; }
+    }
+    if (!opcodeOk) return false;
+
+    size_t dlSize = WalkDLLength(fileBase, fileSize, targetByteOff);
+    if (dlSize == 0) return false;
+    ctx.extents.push_back({targetByteOff,
+                            static_cast<uint32_t>(dlSize),
+                            CanonicalExtentType::DisplayList});
+    return true;
+}
+
 void TryChainFixup(uint8_t* fileBase, size_t fileSize,
                    uint32_t slotByteOff, uint32_t targetByteOff,
                    ChainFixupCtx& ctx) {
@@ -376,6 +459,9 @@ void TryChainFixup(uint8_t* fileBase, size_t fileSize,
     } else if (opcode == GBI_VTX) {
         if ((slotByteOff & 0x7) != 4) return;  // packed-cmd alignment guard
         ChainFixupVertex(fileBase, fileSize, slotByteOff, targetByteOff, w0, ctx);
+    } else if (opcode == GBI_DL) {
+        if ((slotByteOff & 0x7) != 4) return;  // packed-cmd alignment guard
+        ChainRecordDL(fileBase, fileSize, targetByteOff, w0, ctx);
     }
 }
 
