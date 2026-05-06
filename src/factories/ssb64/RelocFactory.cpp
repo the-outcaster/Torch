@@ -8,6 +8,7 @@
 
 #include <iomanip>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -119,7 +120,9 @@ ExportResult SSB64::RelocCodeExporter::Export(std::ostream& write,
 // G_SETTIMG / G_DL / G_MTX rewriting comes in 1c-3/-4/-5.
 static constexpr uint8_t  kUcodeF3DEX2     = 4;
 static constexpr uint8_t  kGBI_VTX         = 0x01;
+static constexpr uint8_t  kGBI_SETTIMG     = 0xFD;
 static constexpr uint8_t  kGBI_VTX_OTR     = 0x32;  // G_VTX_OTR_HASH
+static constexpr uint8_t  kGBI_SETTIMG_OTR = 0x20;  // G_SETTIMG_OTR_HASH
 static constexpr uint8_t  kFileSegmentId   = 0x0E;
 
 static inline uint32_t LoadU32LE(const uint8_t* p) {
@@ -144,16 +147,27 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
     const std::unordered_map<uint32_t, uint32_t>& slotToTarget,
     const std::vector<SSB64::SubResourceRegion>& subResources) {
 
-    // Build a Vtx sub-region table once. Linear scan per cmd is fine — the
-    // typical bundle has fewer than ~50 vtx sub-resources.
+    // Build sub-region tables once. Linear scan per cmd is fine — the typical
+    // bundle has well under 100 sub-resources of each kind.
     std::vector<const SSB64::SubResourceRegion*> vtxSubs;
+    std::vector<const SSB64::SubResourceRegion*> texSubs;
     for (const auto& sub : subResources) {
-        if (sub.Kind == SSB64::SubResourceKind::Vertex) {
-            vtxSubs.push_back(&sub);
+        if (sub.Kind == SSB64::SubResourceKind::Vertex) vtxSubs.push_back(&sub);
+        else if (sub.Kind == SSB64::SubResourceKind::TextureBytes ||
+                 sub.Kind == SSB64::SubResourceKind::TextureU16) {
+            texSubs.push_back(&sub);
         }
     }
     auto findVtxSub = [&](uint32_t targetOff) -> const SSB64::SubResourceRegion* {
         for (const auto* sub : vtxSubs) {
+            if (targetOff >= sub->Offset && targetOff < sub->Offset + sub->Size) {
+                return sub;
+            }
+        }
+        return nullptr;
+    };
+    auto findTexSub = [&](uint32_t targetOff) -> const SSB64::SubResourceRegion* {
+        for (const auto* sub : texSubs) {
             if (targetOff >= sub->Offset && targetOff < sub->Offset + sub->Size) {
                 return sub;
             }
@@ -171,29 +185,22 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
         uint8_t opcode = static_cast<uint8_t>(w0 >> 24);
         bool rewrote = false;
 
-        if (opcode == kGBI_VTX) {
-            uint32_t target = 0;
-            bool haveTarget = false;
-
-            // Segment-0x0E reference (resolved at extraction by pass-2).
+        // Resolve cmd's w1 target (segment-0x0E or chain slot) once for the
+        // opcodes we rewrite — same logic for G_VTX and G_SETTIMG.
+        auto resolveTarget = [&]() -> std::optional<uint32_t> {
             if (((w1 >> 24) & 0xFF) == kFileSegmentId) {
-                target = w1 & 0x00FFFFFFu;
-                haveTarget = true;
-            } else {
-                // Otherwise the cmd's w1 is a chain slot — its byte offset
-                // within the file is dlStart + cmdOff + 4. The chain walker
-                // recorded what target_offset that slot resolves to.
-                uint32_t slotByteOff = dlStart + cmdOff + 4;
-                auto it = slotToTarget.find(slotByteOff);
-                if (it != slotToTarget.end()) {
-                    target = it->second;
-                    haveTarget = true;
-                }
+                return w1 & 0x00FFFFFFu;
             }
+            uint32_t slotByteOff = dlStart + cmdOff + 4;
+            auto it = slotToTarget.find(slotByteOff);
+            if (it != slotToTarget.end()) return it->second;
+            return std::nullopt;
+        };
 
-            if (haveTarget) {
-                if (auto sub = findVtxSub(target)) {
-                    uint32_t offsetInSub = target - sub->Offset;
+        if (opcode == kGBI_VTX) {
+            if (auto target = resolveTarget()) {
+                if (auto sub = findVtxSub(*target)) {
+                    uint32_t offsetInSub = *target - sub->Offset;
                     // Replace opcode byte with G_VTX_OTR_HASH; preserve n
                     // (bits 12-19) and dest_end (bits 1-7) from the original
                     // w0. The LUS interpreter reads these the same way.
@@ -203,13 +210,32 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
 
                     std::string fullPath = bundlePath + "/" + sub->Path;
                     uint64_t hash = CRC64(fullPath.c_str());
-                    uint32_t hashHi = static_cast<uint32_t>(hash >> 32);
-                    uint32_t hashLo = static_cast<uint32_t>(hash & 0xFFFFFFFFu);
 
                     AppendU32LE(rewritten, newW0);
                     AppendU32LE(rewritten, newW1);
-                    AppendU32LE(rewritten, hashHi);
-                    AppendU32LE(rewritten, hashLo);
+                    AppendU32LE(rewritten, static_cast<uint32_t>(hash >> 32));
+                    AppendU32LE(rewritten, static_cast<uint32_t>(hash & 0xFFFFFFFFu));
+                    rewrote = true;
+                }
+            }
+        } else if (opcode == kGBI_SETTIMG) {
+            if (auto target = resolveTarget()) {
+                if (auto sub = findTexSub(*target)) {
+                    uint32_t offsetInSub = *target - sub->Offset;
+                    // Replace opcode byte with G_SETTIMG_OTR_HASH; keep fmt
+                    // (bits 21-23), siz (bits 19-20), and width-1 encoding
+                    // (bits 0-11) from the original w0.
+                    uint32_t newW0 = (static_cast<uint32_t>(kGBI_SETTIMG_OTR) << 24)
+                                   | (w0 & 0x00FFFFFFu);
+                    uint32_t newW1 = offsetInSub;
+
+                    std::string fullPath = bundlePath + "/" + sub->Path;
+                    uint64_t hash = CRC64(fullPath.c_str());
+
+                    AppendU32LE(rewritten, newW0);
+                    AppendU32LE(rewritten, newW1);
+                    AppendU32LE(rewritten, static_cast<uint32_t>(hash >> 32));
+                    AppendU32LE(rewritten, static_cast<uint32_t>(hash & 0xFFFFFFFFu));
                     rewrote = true;
                 }
             }
