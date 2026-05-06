@@ -287,24 +287,91 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
                 }
             }
         } else if (opcode == kGBI_SETTIMG) {
-            if (auto target = resolveTarget()) {
+            // PHASE 1c-3 DISABLED: G_SETTIMG OTR rewriting was producing
+            // heap-buffer-overflows at GfxDpLoadTlut (ASan-found,
+            // interpreter.cpp:3457). The bound texture sub-resource is
+            // sized by the static cmd that sized it but a future LOADTLUT/
+            // LOADBLOCK can request more bytes than the sub-resource holds
+            // — the cross-cmd state means we can't reliably bounds-check
+            // at extraction. For now fall through to the seg-0x0E
+            // substitution which routes through ram_dst at runtime
+            // (texture data is correctly byte-swapped there).
+            //
+            // Trade-off: textures still EMITTED as sub-resources for
+            // modder access, but runtime cmds DON'T resolve through them
+            // — modder texture overrides via the OTR-hash path are lost
+            // until Phase 1c-3 is re-introduced with a safer sizing
+            // strategy (e.g., LOAD-aware sub-resource emission that
+            // covers all (offset, byteCount) pairs).
+            if (false) {
+                if (auto target = resolveTarget()) {
                 if (auto sub = findTexSub(*target)) {
                     uint32_t offsetInSub = *target - sub->Offset;
-                    // Replace opcode byte with G_SETTIMG_OTR_HASH; keep fmt
-                    // (bits 21-23), siz (bits 19-20), and width-1 encoding
-                    // (bits 0-11) from the original w0.
-                    uint32_t newW0 = (static_cast<uint32_t>(kGBI_SETTIMG_OTR) << 24)
-                                   | (w0 & 0x00FFFFFFu);
-                    uint32_t newW1 = offsetInSub;
+                    // Bounds-check the upcoming LOADBLOCK/LOADTLUT load
+                    // against the sub-resource size. ASan caught this case
+                    // at GfxDpLoadTlut (interpreter.cpp:3457): a SETTIMG
+                    // OTR-rewrite bound a sub-resource that's too small for
+                    // a follow-on LOADTLUT's count, the runtime memcpy then
+                    // reads past the buffer end. Walk forward up to 8 cmds
+                    // looking for a LOAD; if found, compute byteCount and
+                    // validate. If the load doesn't fit, fall through to
+                    // the seg-0x0E substitution (handled in !rewrote
+                    // branch) so the runtime resolves through the parent
+                    // bundle's ram_dst.
+                    uint32_t loadByteCount = 0;
+                    bool foundLoad = false;
+                    for (int step = 1; step <= 8; step++) {
+                        uint32_t walkOff = cmdOff + step * 8u;
+                        if (walkOff + 8u > dlSize) break;
+                        uint32_t walkW0 = LoadU32LE(fileData + dlStart + walkOff);
+                        uint32_t walkW1 = LoadU32LE(fileData + dlStart + walkOff + 4);
+                        uint8_t walkOp = static_cast<uint8_t>(walkW0 >> 24);
+                        if (walkOp == 0xF3u) {  // G_LOADBLOCK
+                            uint32_t lrs = (walkW1 >> 12) & 0xFFFu;
+                            uint32_t numTexels = lrs + 1u;
+                            uint32_t siz = (w0 >> 19) & 0x3u;
+                            uint32_t bpp = siz == 0 ? 4u : siz == 1 ? 8u : siz == 2 ? 16u : 32u;
+                            loadByteCount = (numTexels * bpp + 7u) / 8u;
+                            loadByteCount = (loadByteCount + 3u) & ~3u;
+                            foundLoad = true; break;
+                        }
+                        if (walkOp == 0xF0u) {  // G_LOADTLUT
+                            uint32_t count = ((walkW1 >> 14) & 0x3FFu) + 1u;
+                            loadByteCount = count * 2u;
+                            loadByteCount = (loadByteCount + 3u) & ~3u;
+                            foundLoad = true; break;
+                        }
+                        if (walkOp == 0xFDu) break;  // next SETTIMG, abort scan
+                    }
+                    // If no load was found within the lookahead window, the
+                    // upcoming load may be in another sub-DL or further down
+                    // the cmd stream. Be conservative: only allow OTR rewrite
+                    // when offsetInSub==0 (sub-resource starts EXACTLY at
+                    // this target — sized to fit its own load by pass-2).
+                    // Mid-buffer SETTIMG bindings without a known byteCount
+                    // can read past the end if the upcoming load is larger
+                    // than (sub.Size - offsetInSub).
+                    bool fits = foundLoad
+                        ? (offsetInSub + loadByteCount <= sub->Size)
+                        : (offsetInSub == 0);
+                    if (fits) {
+                        // Replace opcode byte with G_SETTIMG_OTR_HASH; keep fmt
+                        // (bits 21-23), siz (bits 19-20), and width-1 encoding
+                        // (bits 0-11) from the original w0.
+                        uint32_t newW0 = (static_cast<uint32_t>(kGBI_SETTIMG_OTR) << 24)
+                                       | (w0 & 0x00FFFFFFu);
+                        uint32_t newW1 = offsetInSub;
 
-                    std::string fullPath = bundlePath + "/" + sub->Path;
-                    uint64_t hash = CRC64(fullPath.c_str());
+                        std::string fullPath = bundlePath + "/" + sub->Path;
+                        uint64_t hash = CRC64(fullPath.c_str());
 
-                    AppendU32LE(rewritten, newW0);
-                    AppendU32LE(rewritten, newW1);
-                    AppendU32LE(rewritten, static_cast<uint32_t>(hash >> 32));
-                    AppendU32LE(rewritten, static_cast<uint32_t>(hash & 0xFFFFFFFFu));
-                    rewrote = true;
+                        AppendU32LE(rewritten, newW0);
+                        AppendU32LE(rewritten, newW1);
+                        AppendU32LE(rewritten, static_cast<uint32_t>(hash >> 32));
+                        AppendU32LE(rewritten, static_cast<uint32_t>(hash & 0xFFFFFFFFu));
+                        rewrote = true;
+                    }
+                }
                 }
             }
         } else if (opcode == kGBI_DL) {
