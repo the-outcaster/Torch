@@ -332,8 +332,35 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
         }
 
         if (!rewrote) {
+            // If w1 is at a chain-slot byte offset (the chain walker recorded
+            // it as an InternSlot pointing at TargetOffset), the value still
+            // holds the on-disk chain encoding `(next<<16)|target_words`. For
+            // the parent bundle's load this gets overwritten with a runtime
+            // token by the bridge — but the bytes inside a DL sub-resource
+            // buffer are a SEPARATE allocation the bridge never touches, so
+            // leaving the chain encoding here leaks 0x70xxxxxx-shape values
+            // into the interpreter as cmd args, eventually hitting
+            // gfx_set_timg_handler_rdp / GfxSpVertex with a bogus pointer.
+            //
+            // Substitute segment-0x0E + target_byte_offset so the runtime's
+            // SegAddr resolves through mSegmentPointers[0x0E] (the game's
+            // scene-setup code binds segment 0x0E to the parent bundle's
+            // load base before invoking the DL). Only applies when the cmd
+            // wasn't OTR-rewritten above (e.g., G_SETTIMG whose target isn't
+            // a classified texture sub-resource — palette data, 32bpp images,
+            // etc.). Cmds whose w1 is already in segment form pass through
+            // unchanged.
+            uint32_t outW1 = w1;
+            if (((w1 >> 24) & 0xFFu) != kFileSegmentId) {
+                uint32_t slotByteOff = dlStart + cmdOff + 4;
+                auto it = slotToTarget.find(slotByteOff);
+                if (it != slotToTarget.end()) {
+                    outW1 = (static_cast<uint32_t>(kFileSegmentId) << 24)
+                          | (it->second & 0x00FFFFFFu);
+                }
+            }
             AppendU32LE(rewritten, w0);
-            AppendU32LE(rewritten, w1);
+            AppendU32LE(rewritten, outW1);
         }
         cmdOff += 8;
     }
