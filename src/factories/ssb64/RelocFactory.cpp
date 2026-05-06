@@ -12,26 +12,27 @@ extern "C" {
 }
 
 // ============================================================================
-//  Torch → .o2r binary export — RelocFile resource v1
+//  Torch → .o2r binary export — RelocFile resource v2
 // ============================================================================
 //
 //  Binary format written into the .o2r archive (after the 0x40-byte LUS header):
 //
 //    u32  file_id
-//    u16  reloc_intern_offset      (word offset, 0xFFFF = none)
-//    u16  reloc_extern_offset      (word offset, 0xFFFF = none)
-//    u32  num_extern_file_ids
-//    u16[num_extern_file_ids]  extern_file_ids
-//    u8   is_figatree              (1 if the fighter-figatree halfswap was applied)
+//    u8   is_figatree              (1 if the figatree halfswap was applied)
+//    u32  num_intern_slots
+//    repeat: u32 slot_offset, u32 target_offset           (both in bytes)
+//    u32  num_extern_slots
+//    repeat: u32 slot_offset, u32 target_offset, u16 dep_file_id
 //    u32  num_canonical_extents
-//    repeat: u32 offset, u32 size, u8 type   (see CanonicalExtentType)
-//    u32  decompressed_data_size   (bytes)
-//    u8[decompressed_data_size]  decompressed_data  (canonical host-LE)
+//    repeat: u32 offset, u32 size, u8 type                (CanonicalExtentType)
+//    u32  decompressed_data_size
+//    u8[decompressed_data_size]  decompressed_data        (canonical host-LE)
 //
-//  Phase 0a (this version): the data is post pass-1 BSWAP32, post pass-2
-//  DL-aware targeted fixups, and (for figatree bundles only) post u16
-//  halfswap of every non-chain-slot word. The reloc chain encoding is
-//  preserved unchanged so the port's load-time chain walker still works.
+//  Phase 0b: pass-1 BSWAP32, pass-2 DL-aware fixups, the chain-walk-driven
+//  texture/vertex fixup, and (for figatree bundles only) the u16 halfswap
+//  have all been applied at extraction time. The reloc chains are decoded
+//  into flat slot lists; the port walks those directly and writes tokens
+//  into the recorded slot offsets at load time without any chain decoding.
 //
 // ============================================================================
 
@@ -101,18 +102,23 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
     auto reloc = std::static_pointer_cast<SSB64::RelocData>(raw);
     auto writer = LUS::BinaryWriter();
 
-    WriteHeader(writer, Torch::ResourceType::SSB64Reloc, /*version=*/1);
+    WriteHeader(writer, Torch::ResourceType::SSB64Reloc, /*version=*/2);
 
     writer.Write(reloc->mFileId);
-    writer.Write(reloc->mRelocInternOffset);
-    writer.Write(reloc->mRelocExternOffset);
+    writer.Write((uint8_t)(reloc->mIsFigatree ? 1 : 0));
 
-    writer.Write((uint32_t)reloc->mExternFileIds.size());
-    for (uint16_t id : reloc->mExternFileIds) {
-        writer.Write(id);
+    writer.Write((uint32_t)reloc->mInternSlots.size());
+    for (const auto& s : reloc->mInternSlots) {
+        writer.Write(s.slotOffset);
+        writer.Write(s.targetOffset);
     }
 
-    writer.Write((uint8_t)(reloc->mIsFigatree ? 1 : 0));
+    writer.Write((uint32_t)reloc->mExternSlots.size());
+    for (const auto& s : reloc->mExternSlots) {
+        writer.Write(s.slotOffset);
+        writer.Write(s.targetOffset);
+        writer.Write(s.depFileId);
+    }
 
     writer.Write((uint32_t)reloc->mCanonicalExtents.size());
     for (const auto& ext : reloc->mCanonicalExtents) {
@@ -220,13 +226,17 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
         }
     }
 
-    // --- Phase 0a: eager byte-swap + figatree halfswap ---
-    // Pass 1 (blanket BSWAP32) and Pass 2 (DL-aware texture/vertex fixup) move
-    // out of the runtime bridge. The data emitted into the .o2r is now in
-    // canonical host byte order; canonicalExtents records the byte ranges
-    // touched so the port can register them as already-fixed.
+    // --- Phase 0a: pass-1 BSWAP32 + pass-2 DL-aware fixups ---
     auto canonicalExtents = SSB64::RelocByteSwapBlob(decompressed.data(),
                                                       decompressed.size());
+
+    // --- Phase 0b: chain decode → flat slot lists + chain-driven fixup ---
+    std::vector<SSB64::RelocInternSlot> internSlots;
+    std::vector<SSB64::RelocExternSlot> externSlots;
+    SSB64::RelocWalkAndFixupChains(decompressed.data(), decompressed.size(),
+                                    relocIntern, relocExtern,
+                                    externFileIds,
+                                    internSlots, externSlots, canonicalExtents);
 
     // Figatree files (fighter animations / submotions / SCExplainMain) need
     // an additional u16-halfswap applied to every non-chain-slot word so the
@@ -240,7 +250,7 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
             isFigatree = true;
             auto figExtents = SSB64::RelocFigatreeHalfswap(
                 decompressed.data(), decompressed.size(),
-                relocIntern, relocExtern);
+                internSlots, externSlots);
             for (auto& e : figExtents) {
                 canonicalExtents.push_back(e);
             }
@@ -248,7 +258,8 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
     }
 
     return std::make_shared<SSB64::RelocData>(
-        fileId, relocIntern, relocExtern,
-        std::move(externFileIds), std::move(decompressed),
+        fileId,
+        std::move(internSlots), std::move(externSlots),
+        std::move(decompressed),
         std::move(canonicalExtents), isFigatree);
 }

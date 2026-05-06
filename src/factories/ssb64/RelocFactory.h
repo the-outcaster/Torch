@@ -17,30 +17,33 @@ static constexpr uint32_t RELOC_DATA_START        = RELOC_TABLE_ROM_ADDR + RELOC
 /**
  * Parsed reloc file data — holds decompressed file contents and relocation metadata.
  *
- * Phase 0a: mDecompressedData is now in canonical (host-LE) byte order; pass-1
- * BSWAP32, pass-2 DL-aware fixups, and the fighter-figatree halfswap (where
- * applicable) have already been applied. mCanonicalExtents lists the byte
- * ranges Torch fixed up so the runtime can seed its idempotency tracking sets
- * and avoid double-fixup. The reloc chain encoding is preserved untouched in
- * the data; the port still walks it at load time to register pointer tokens.
+ * Phase 0b: in addition to canonical-LE data + canonical extents (Phase 0a),
+ * the relocation chains are decoded into flat slot lists. mInternSlots and
+ * mExternSlots replace the (relocInternOffset, relocExternOffset, externFileIds[])
+ * triple — the port no longer walks chains at load time; it iterates the flat
+ * lists and registers pointer tokens directly.
+ *
+ * The chain-driven texture/vertex fixup that ran during the port's load-time
+ * chain walk is also applied at extraction; its byte-extents are folded into
+ * mCanonicalExtents alongside the Pass-2 ones.
  */
 class RelocData : public IParsedData {
 public:
     uint32_t mFileId;
-    uint16_t mRelocInternOffset;    // internal reloc chain start (in u32 words), 0xFFFF = none
-    uint16_t mRelocExternOffset;    // external reloc chain start (in u32 words), 0xFFFF = none
-    std::vector<uint16_t> mExternFileIds;  // IDs of files referenced by external relocations
+    std::vector<RelocInternSlot> mInternSlots;
+    std::vector<RelocExternSlot> mExternSlots;
     std::vector<uint8_t> mDecompressedData;
     std::vector<CanonicalExtent> mCanonicalExtents;
     bool mIsFigatree;
 
-    RelocData(uint32_t fileId, uint16_t relocIntern, uint16_t relocExtern,
-              std::vector<uint16_t> externIds, std::vector<uint8_t> data,
+    RelocData(uint32_t fileId,
+              std::vector<RelocInternSlot> internSlots,
+              std::vector<RelocExternSlot> externSlots,
+              std::vector<uint8_t> data,
               std::vector<CanonicalExtent> extents, bool isFigatree)
         : mFileId(fileId)
-        , mRelocInternOffset(relocIntern)
-        , mRelocExternOffset(relocExtern)
-        , mExternFileIds(std::move(externIds))
+        , mInternSlots(std::move(internSlots))
+        , mExternSlots(std::move(externSlots))
         , mDecompressedData(std::move(data))
         , mCanonicalExtents(std::move(extents))
         , mIsFigatree(isFigatree)

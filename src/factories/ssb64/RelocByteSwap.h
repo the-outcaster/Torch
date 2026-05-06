@@ -42,19 +42,58 @@ struct CanonicalExtent {
 // extraction time because the pass runs once per file).
 std::vector<CanonicalExtent> RelocByteSwapBlob(uint8_t* data, size_t size);
 
-// Fighter-figatree u16 halfswap.
-// Applies rotate16 to every u32 word in the blob whose chain-entry status is
-// 0 (i.e. NOT a slot in either the internal or external relocation chain).
-// The chain encoding is decoded non-destructively — the chain words are
-// preserved unchanged so the port's load-time chain walker still finds them.
+// One flat reloc slot — a 4-byte position in the data where the port will
+// write a u32 token whose resolved pointer is `data_base + targetOffset`.
+struct RelocInternSlot {
+    uint32_t slotOffset;     // bytes from data start
+    uint32_t targetOffset;   // bytes from data start
+};
+
+// One extern reloc slot — same as intern but the target lives in a different
+// reloc bundle. depFileId is the SSB64 file_id of that bundle (0..2131).
+// The runtime maps depFileId → archive path via gRelocFileTable just like
+// today; only the chain decoding moves to extraction time.
+struct RelocExternSlot {
+    uint32_t slotOffset;     // bytes from data start
+    uint32_t targetOffset;   // bytes from data start of dep bundle
+    uint16_t depFileId;
+};
+
+// Walk the internal and external relocation chains, decode them into flat
+// slot lists, and apply the chain-driven texture / vertex fixup that mirrors
+// port/bridge/lbreloc_byteswap.cpp:portRelocFixupTextureFromChain.
 //
-// Mutates the blob in place. Returns a single CanonicalExtent of type
-// Figatree spanning the file (port uses this purely as a load-time marker;
-// see RelocFigatreeHalfswap rationale in the port comment).
+// On entry: data is post Pass-1 + Pass-2. The chain encoding is still in the
+// data words (each chain slot stores `(next_offset << 16) | target_offset` in
+// u32-word units), and this function reads them.
+//
+// On exit: outInternSlots and outExternSlots contain the decoded flat lists.
+// The chain words themselves are LEFT UNCHANGED in the data — the port will
+// overwrite them with tokens at load time. Per-region fixups for chain-
+// resolved vertex/texture targets are applied to the data and appended to
+// outFixupExtents.
+//
+// internStart / externStart are u32-word offsets (0xFFFF = empty chain),
+// matching the on-ROM RelocFile header semantics.
+void RelocWalkAndFixupChains(uint8_t* data, size_t size,
+                              uint16_t internStart, uint16_t externStart,
+                              const std::vector<uint16_t>& externFileIds,
+                              std::vector<RelocInternSlot>& outInternSlots,
+                              std::vector<RelocExternSlot>& outExternSlots,
+                              std::vector<CanonicalExtent>& outFixupExtents);
+
+// Fighter-figatree u16 halfswap.
+// Applies rotate16 to every u32 word in the blob whose byte offset is NOT a
+// chain slot (per the supplied flat slot lists). This preserves the same
+// "halfswap-everything-except-chain-entries" behavior the port-side load-time
+// path used to apply via the figatree_reloc_words array.
+//
+// Mutates the blob in place. Returns a single Figatree extent spanning the
+// whole file as an informational marker.
 std::vector<CanonicalExtent> RelocFigatreeHalfswap(
     uint8_t* data, size_t size,
-    uint16_t relocInternOffset,
-    uint16_t relocExternOffset);
+    const std::vector<RelocInternSlot>& internSlots,
+    const std::vector<RelocExternSlot>& externSlots);
 
 // Predicate: does this archive path identify a file that needs the figatree
 // halfswap? Mirrors port/bridge/lbreloc_bridge.cpp:portRelocIsFighterFigatreeFile.

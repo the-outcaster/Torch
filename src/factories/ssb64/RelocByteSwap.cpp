@@ -1,6 +1,7 @@
 #include "RelocByteSwap.h"
 
 #include <cstring>
+#include <unordered_set>
 
 namespace SSB64 {
 
@@ -221,29 +222,250 @@ std::vector<CanonicalExtent> RelocByteSwapBlob(uint8_t* data, size_t size) {
     return regions;
 }
 
-// Walk a single relocation chain non-destructively, marking each chain-slot
-// word index in `chainWords`. Stops on 0xFFFF terminator or when the next
-// offset would land outside the buffer (defensive — matches port behavior).
+// Chain-driven fixup helpers — port of
+// port/bridge/lbreloc_byteswap.cpp:chain_fixup_settimg / chain_fixup_vertex.
+// The post-Pass-1+Pass-2 data is read in canonical native byte order; the
+// chain entry tells us where the target lives. We classify by the cmd word
+// preceding the slot (slotByteOff - 4) and apply the matching per-region
+// fixup, mirroring the runtime behavior bit-for-bit (modulo idempotency
+// tracking, which we replace with a per-extraction visited set).
+
 namespace {
-void MarkChainSlots(const uint32_t* words, size_t numWords,
-                    uint16_t startOffset, std::vector<uint8_t>& chainWords) {
-    uint16_t cur = startOffset;
-    while (cur != 0xFFFF) {
-        size_t idx = static_cast<size_t>(cur);
-        if (idx >= numWords) break;
-        if (idx < chainWords.size()) {
-            chainWords[idx] = 1;
-        }
-        uint16_t next = static_cast<uint16_t>(words[idx] >> 16);
-        cur = next;
+
+struct ChainFixupCtx {
+    std::vector<CanonicalExtent>& extents;
+    std::unordered_set<uint64_t> visited;  // dedupes pass-2 ↔ chain overlap
+};
+
+// Insert a 64-bit key that combines the type tag and the byte offset so a
+// vertex-fixup mark and a texture-fixup mark on the same address don't
+// alias. `tag` is one of CanonicalExtentType.
+bool MarkVisited(ChainFixupCtx& ctx, CanonicalExtentType tag, uint32_t off) {
+    uint64_t key = (static_cast<uint64_t>(static_cast<uint8_t>(tag)) << 32) | off;
+    return ctx.visited.insert(key).second;
+}
+
+bool ChainFixupSettimg(uint8_t* fileBase, size_t fileSize,
+                       uint32_t slotByteOff, uint32_t targetByteOff,
+                       uint32_t w0, ChainFixupCtx& ctx) {
+    uint32_t siz = (w0 >> 19) & 0x03;
+
+    // Walk forward up to 8 cmds (64 bytes) for G_LOADBLOCK / G_LOADTLUT.
+    uint32_t loadblockW1 = 0;
+    uint32_t loadtlutW1  = 0;
+    int      foundLoad   = 0;
+    for (int step = 1; step <= 8; step++) {
+        size_t walkOff = static_cast<size_t>(slotByteOff) - 4
+                       + static_cast<size_t>(step * 8);
+        if (walkOff + 8 > fileSize) break;
+        uint32_t walkW0 = *reinterpret_cast<const uint32_t*>(fileBase + walkOff);
+        uint32_t walkW1 = *reinterpret_cast<const uint32_t*>(fileBase + walkOff + 4);
+        uint8_t  walkOp = static_cast<uint8_t>(walkW0 >> 24);
+        if (walkOp == GBI_LOADBLOCK)  { loadblockW1 = walkW1; foundLoad = 1; break; }
+        if (walkOp == GBI_LOADTLUT)   { loadtlutW1  = walkW1; foundLoad = 2; break; }
+        if (walkOp == GBI_SETTIMG)    return false;
+    }
+    if (!foundLoad) return false;
+
+    uint32_t texBytes = 0;
+    if (foundLoad == 1) {
+        uint32_t lrs       = (loadblockW1 >> 12) & 0xFFF;
+        uint32_t numTexels = lrs + 1;
+        uint32_t bpp = (siz == G_IM_SIZ_4b)  ? 4
+                     : (siz == G_IM_SIZ_8b)  ? 8
+                     : (siz == G_IM_SIZ_16b) ? 16
+                     : (siz == G_IM_SIZ_32b) ? 32
+                     : 0;
+        if (bpp == 0) return false;
+        texBytes = (numTexels * bpp + 7) / 8;
+    } else {
+        uint32_t count = ((loadtlutW1 >> 14) & 0x3FF) + 1;
+        texBytes = count * 2;
+    }
+    texBytes = (texBytes + 3) & ~3u;
+    if (texBytes == 0) return false;
+    if (static_cast<size_t>(targetByteOff) + texBytes > fileSize) {
+        texBytes = static_cast<uint32_t>(fileSize - targetByteOff);
+        texBytes &= ~3u;
+        if (texBytes == 0) return false;
+    }
+
+    // Texture-style "BSWAP32 each word" matches port behavior for all of
+    // 4b/8b/16b/32b — pass-1 reversed each word; this restores N64 BE order.
+    if (!MarkVisited(ctx, CanonicalExtentType::TextureBytes, targetByteOff)) {
+        return true; // already fixed by pass-2 or earlier chain entry
+    }
+    uint32_t* region = reinterpret_cast<uint32_t*>(fileBase + targetByteOff);
+    size_t numWords = texBytes / 4;
+    for (size_t i = 0; i < numWords; i++) {
+        region[i] = bswap32(region[i]);
+    }
+    // Use TextureBytes for 4b/8b/32b and TextureU16 for 16b/palette so the
+    // port's seeder picks the right runtime tracking buckets. (Both paths
+    // BSWAP32 in this implementation; the type tag only steers per-word
+    // marker insertion in portRelocSeedCanonicalExtent.)
+    CanonicalExtentType ty = (siz == G_IM_SIZ_16b || foundLoad == 2)
+        ? CanonicalExtentType::TextureU16
+        : CanonicalExtentType::TextureBytes;
+    ctx.extents.push_back({targetByteOff, texBytes, ty});
+    return true;
+}
+
+bool ChainFixupVertex(uint8_t* fileBase, size_t fileSize,
+                      uint32_t slotByteOff, uint32_t targetByteOff,
+                      uint32_t w0, ChainFixupCtx& ctx) {
+    // Strict validation — opcode 0x01 collides with many random struct words.
+    if ((w0 & 0x00F00000) != 0) return false;  // reserved bits must be zero
+    if ((w0 & 0x1) != 0)        return false;  // count<<1 must be even
+
+    uint32_t numVtx = (w0 >> 12) & 0xFF;
+    uint32_t endIdx = (w0 & 0xFFE) >> 1;
+    if (numVtx == 0 || numVtx > 32) return false;
+    if (endIdx > 32 || endIdx < numVtx) return false;
+
+    size_t totalBytes = static_cast<size_t>(numVtx) * 16;
+    if (static_cast<size_t>(targetByteOff) + totalBytes > fileSize) return false;
+
+    uint32_t* region = reinterpret_cast<uint32_t*>(fileBase + targetByteOff);
+
+    // Content-based sanity check on the FIRST vertex (same heuristic as port:
+    // ob coords < ±16384, flag must be zero).
+    {
+        int16_t  ob0  = static_cast<int16_t>((region[0] >> 16) & 0xFFFF);
+        int16_t  ob1  = static_cast<int16_t>(region[0] & 0xFFFF);
+        int16_t  ob2  = static_cast<int16_t>((region[1] >> 16) & 0xFFFF);
+        uint16_t flag = static_cast<uint16_t>(region[1] & 0xFFFF);
+        constexpr int kMaxCoord = 16384;
+        if (ob0 < -kMaxCoord || ob0 > kMaxCoord) return false;
+        if (ob1 < -kMaxCoord || ob1 > kMaxCoord) return false;
+        if (ob2 < -kMaxCoord || ob2 > kMaxCoord) return false;
+        if (flag != 0) return false;
+    }
+
+    // Per-Vtx idempotency match — pass2 caches per-Vtx, so do the same here.
+    bool anyApplied = false;
+    for (uint32_t i = 0; i < numVtx; i++) {
+        uint32_t vtxOff = targetByteOff + i * 16;
+        if (!MarkVisited(ctx, CanonicalExtentType::Vertex, vtxOff)) continue;
+        anyApplied = true;
+        region[i * 4 + 0] = rotate16(region[i * 4 + 0]);
+        region[i * 4 + 1] = rotate16(region[i * 4 + 1]);
+        region[i * 4 + 2] = rotate16(region[i * 4 + 2]);
+        region[i * 4 + 3] = bswap32(region[i * 4 + 3]);
+    }
+    if (anyApplied) {
+        ctx.extents.push_back({targetByteOff,
+                                static_cast<uint32_t>(totalBytes),
+                                CanonicalExtentType::Vertex});
+    }
+    return true;
+}
+
+void TryChainFixup(uint8_t* fileBase, size_t fileSize,
+                   uint32_t slotByteOff, uint32_t targetByteOff,
+                   ChainFixupCtx& ctx) {
+    if (slotByteOff < 4 ||
+        static_cast<size_t>(slotByteOff) + 4 > fileSize ||
+        static_cast<size_t>(targetByteOff) >= fileSize) {
+        return;
+    }
+    uint32_t w0 = *reinterpret_cast<const uint32_t*>(fileBase + slotByteOff - 4);
+    uint8_t  opcode = static_cast<uint8_t>(w0 >> 24);
+    if (opcode == GBI_SETTIMG) {
+        ChainFixupSettimg(fileBase, fileSize, slotByteOff, targetByteOff, w0, ctx);
+    } else if (opcode == GBI_VTX) {
+        if ((slotByteOff & 0x7) != 4) return;  // packed-cmd alignment guard
+        ChainFixupVertex(fileBase, fileSize, slotByteOff, targetByteOff, w0, ctx);
     }
 }
+
+void SeedVisitedFromExtents(ChainFixupCtx& ctx,
+                            const std::vector<CanonicalExtent>& pass2) {
+    for (const auto& e : pass2) {
+        if (e.type == CanonicalExtentType::Vertex) {
+            uint32_t numVtx = e.size / 16;
+            for (uint32_t i = 0; i < numVtx; i++) {
+                MarkVisited(ctx, CanonicalExtentType::Vertex, e.offset + i * 16);
+            }
+        } else if (e.type == CanonicalExtentType::TextureBytes ||
+                   e.type == CanonicalExtentType::TextureU16) {
+            MarkVisited(ctx, CanonicalExtentType::TextureBytes, e.offset);
+            MarkVisited(ctx, CanonicalExtentType::TextureU16,   e.offset);
+        }
+    }
+}
+
 } // anonymous namespace
+
+void RelocWalkAndFixupChains(uint8_t* data, size_t size,
+                              uint16_t internStart, uint16_t externStart,
+                              const std::vector<uint16_t>& externFileIds,
+                              std::vector<RelocInternSlot>& outInternSlots,
+                              std::vector<RelocExternSlot>& outExternSlots,
+                              std::vector<CanonicalExtent>& outFixupExtents) {
+    if (data == nullptr || size < 4) return;
+
+    uint32_t* words = reinterpret_cast<uint32_t*>(data);
+    size_t numWords = size / 4;
+
+    ChainFixupCtx ctx{outFixupExtents, {}};
+    SeedVisitedFromExtents(ctx, outFixupExtents);
+
+    // --- Internal chain ---
+    {
+        uint16_t cur = internStart;
+        while (cur != 0xFFFF) {
+            size_t idx = static_cast<size_t>(cur);
+            if (idx >= numWords) break;
+            uint32_t slot = words[idx];
+            uint16_t next     = static_cast<uint16_t>(slot >> 16);
+            uint16_t wordsNum = static_cast<uint16_t>(slot & 0xFFFF);
+
+            uint32_t slotOff   = static_cast<uint32_t>(idx * 4);
+            uint32_t targetOff = static_cast<uint32_t>(wordsNum) * 4;
+
+            outInternSlots.push_back({slotOff, targetOff});
+            TryChainFixup(data, size, slotOff, targetOff, ctx);
+
+            cur = next;
+        }
+    }
+
+    // --- External chain ---
+    // Each iteration consumes one slot from externFileIds (in order), matching
+    // the port's load-time logic.
+    {
+        uint16_t cur = externStart;
+        size_t externIdx = 0;
+        while (cur != 0xFFFF) {
+            size_t idx = static_cast<size_t>(cur);
+            if (idx >= numWords) break;
+            uint32_t slot = words[idx];
+            uint16_t next     = static_cast<uint16_t>(slot >> 16);
+            uint16_t wordsNum = static_cast<uint16_t>(slot & 0xFFFF);
+
+            uint16_t depFileId = 0;
+            if (externIdx < externFileIds.size()) {
+                depFileId = externFileIds[externIdx];
+            }
+            externIdx++;
+
+            uint32_t slotOff   = static_cast<uint32_t>(idx * 4);
+            uint32_t targetOff = static_cast<uint32_t>(wordsNum) * 4;
+
+            outExternSlots.push_back({slotOff, targetOff, depFileId});
+            // Extern targets live in a different file; the chain-driven
+            // texture/vertex fixup applies to in-file targets only.
+
+            cur = next;
+        }
+    }
+}
 
 std::vector<CanonicalExtent> RelocFigatreeHalfswap(
     uint8_t* data, size_t size,
-    uint16_t relocInternOffset,
-    uint16_t relocExternOffset) {
+    const std::vector<RelocInternSlot>& internSlots,
+    const std::vector<RelocExternSlot>& externSlots) {
 
     std::vector<CanonicalExtent> extents;
     if (data == nullptr || size < 4) return extents;
@@ -251,24 +473,29 @@ std::vector<CanonicalExtent> RelocFigatreeHalfswap(
     uint32_t* words = reinterpret_cast<uint32_t*>(data);
     size_t numWords = size / 4;
 
-    // Walk both chains non-destructively to identify slot offsets that the
-    // port's load-time chain walker will overwrite with tokens.
-    std::vector<uint8_t> chainWords(numWords, 0);
-    if (relocInternOffset != 0xFFFF) {
-        MarkChainSlots(words, numWords, relocInternOffset, chainWords);
+    // Mark every chain slot's word index so we don't halfswap them — the
+    // port writes tokens into those words at load time, and a halfswap of
+    // a chain-encoded value would corrupt the chain decode (which is fine
+    // here because Torch already decoded it, but matches the original
+    // figatree behavior bit-for-bit).
+    std::vector<uint8_t> chainMask(numWords, 0);
+    for (const auto& s : internSlots) {
+        size_t idx = s.slotOffset / 4;
+        if (idx < numWords) chainMask[idx] = 1;
     }
-    if (relocExternOffset != 0xFFFF) {
-        MarkChainSlots(words, numWords, relocExternOffset, chainWords);
+    for (const auto& s : externSlots) {
+        size_t idx = s.slotOffset / 4;
+        if (idx < numWords) chainMask[idx] = 1;
     }
 
-    // Halfswap every word that is NOT a chain slot.
     for (size_t i = 0; i < numWords; i++) {
-        if (chainWords[i] == 0) {
+        if (chainMask[i] == 0) {
             words[i] = rotate16(words[i]);
         }
     }
 
-    extents.push_back({0u, static_cast<uint32_t>(numWords * 4), CanonicalExtentType::Figatree});
+    extents.push_back({0u, static_cast<uint32_t>(numWords * 4),
+                       CanonicalExtentType::Figatree});
     return extents;
 }
 
