@@ -2,9 +2,12 @@
 #include "RelocByteSwap.h"
 
 #include "Companion.h"
+#include "archive/BinaryWrapper.h"
 #include "spdlog/spdlog.h"
 
 #include <iomanip>
+#include <map>
+#include <sstream>
 #include <stdexcept>
 
 extern "C" {
@@ -12,27 +15,33 @@ extern "C" {
 }
 
 // ============================================================================
-//  Torch → .o2r binary export — RelocFile resource v2
+//  Torch → .o2r binary export — RelocFile resource v3
 // ============================================================================
 //
 //  Binary format written into the .o2r archive (after the 0x40-byte LUS header):
 //
 //    u32  file_id
-//    u8   is_figatree              (1 if the figatree halfswap was applied)
+//    u8   is_figatree
 //    u32  num_intern_slots
-//    repeat: u32 slot_offset, u32 target_offset           (both in bytes)
+//    repeat: u32 slot_offset, u32 target_offset
 //    u32  num_extern_slots
 //    repeat: u32 slot_offset, u32 target_offset, u16 dep_file_id
+//    u32  num_sub_resources
+//    repeat: u32 region_offset, u32 region_size, u8 kind, varstring path
 //    u32  num_canonical_extents
-//    repeat: u32 offset, u32 size, u8 type                (CanonicalExtentType)
+//    repeat: u32 offset, u32 size, u8 type
 //    u32  decompressed_data_size
-//    u8[decompressed_data_size]  decompressed_data        (canonical host-LE)
+//    u8[decompressed_data_size]  decompressed_data
 //
-//  Phase 0b: pass-1 BSWAP32, pass-2 DL-aware fixups, the chain-walk-driven
-//  texture/vertex fixup, and (for figatree bundles only) the u16 halfswap
-//  have all been applied at extraction time. The reloc chains are decoded
-//  into flat slot lists; the port walks those directly and writes tokens
-//  into the recorded slot offsets at load time without any chain decoding.
+//  In addition to the main RelocFile entry, the binary exporter writes one
+//  extra archive entry per sub-resource (e.g. <bundle>/vtx_0). Those entries
+//  are standalone LUS resources (Fast::Vertex etc.) loaded directly by the
+//  port via Ship::ResourceManager.
+//
+//  Phase 1a: vertex arrays referenced through the chain or via segment 0x0E
+//  in-blob DLs are emitted as Fast::Vertex sub-resources; the bridge
+//  resolves intern slots whose target falls in a vertex region to the
+//  sub-resource pointer instead of the main blob.
 //
 // ============================================================================
 
@@ -94,6 +103,53 @@ ExportResult SSB64::RelocCodeExporter::Export(std::ostream& write,
 //  Binary exporter (writes into .o2r archive)
 // ----------------------------------------------------------------------------
 
+// Emit one Fast::Vertex sub-resource directly into the current archive.
+// Mirrors the binary format ResourceFactoryBinaryVertexV0::ReadResource expects:
+//   <0x40-byte OTR header (Vertex, version 0)>
+//   u32  num_vtx
+//   repeat num_vtx times:
+//     int16 ob[3], uint16 flag, int16 tc[2], uint8 cn[4]
+//
+// The canonical-LE blob already has each vertex in this exact field layout,
+// so we read fields straight out of it and the writer (default LE) emits
+// them without conversion.
+static void WriteVertexSubResource(const std::string& archivePath,
+                                    const uint8_t* vtxBytes,
+                                    uint32_t numVtx) {
+    LUS::BinaryWriter w;
+    BaseExporter::WriteHeader(w, Torch::ResourceType::Vertex, /*version=*/0);
+
+    w.Write(numVtx);
+    const uint8_t* p = vtxBytes;
+    for (uint32_t i = 0; i < numVtx; i++) {
+        int16_t  obx  = *reinterpret_cast<const int16_t*>(p + 0);
+        int16_t  oby  = *reinterpret_cast<const int16_t*>(p + 2);
+        int16_t  obz  = *reinterpret_cast<const int16_t*>(p + 4);
+        uint16_t flag = *reinterpret_cast<const uint16_t*>(p + 6);
+        int16_t  tc0  = *reinterpret_cast<const int16_t*>(p + 8);
+        int16_t  tc1  = *reinterpret_cast<const int16_t*>(p + 10);
+        uint8_t  cn0  = p[12], cn1 = p[13], cn2 = p[14], cn3 = p[15];
+        w.Write(obx);
+        w.Write(oby);
+        w.Write(obz);
+        w.Write(flag);
+        w.Write(tc0);
+        w.Write(tc1);
+        w.Write(cn0);
+        w.Write(cn1);
+        w.Write(cn2);
+        w.Write(cn3);
+        p += 16;
+    }
+
+    std::ostringstream stream;
+    w.Finish(stream);
+    auto str = stream.str();
+    Companion::Instance->GetCurrentWrapper()->AddFile(
+        archivePath,
+        std::vector<char>(str.begin(), str.end()));
+}
+
 ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
                                                  std::shared_ptr<IParsedData> raw,
                                                  std::string& entryName,
@@ -102,7 +158,7 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
     auto reloc = std::static_pointer_cast<SSB64::RelocData>(raw);
     auto writer = LUS::BinaryWriter();
 
-    WriteHeader(writer, Torch::ResourceType::SSB64Reloc, /*version=*/2);
+    WriteHeader(writer, Torch::ResourceType::SSB64Reloc, /*version=*/3);
 
     writer.Write(reloc->mFileId);
     writer.Write((uint8_t)(reloc->mIsFigatree ? 1 : 0));
@@ -120,6 +176,14 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
         writer.Write(s.depFileId);
     }
 
+    writer.Write((uint32_t)reloc->mSubResources.size());
+    for (const auto& sub : reloc->mSubResources) {
+        writer.Write(sub.Offset);
+        writer.Write(sub.Size);
+        writer.Write((uint8_t)sub.Kind);
+        writer.Write(sub.Path); // varstring (length-prefixed)
+    }
+
     writer.Write((uint32_t)reloc->mCanonicalExtents.size());
     for (const auto& ext : reloc->mCanonicalExtents) {
         writer.Write(ext.offset);
@@ -132,6 +196,25 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
                  reloc->mDecompressedData.size());
 
     writer.Finish(write);
+
+    // Emit each sub-resource as a separate archive entry. The bundle's main
+    // entry is what the parent Companion writer will store under `replacement`;
+    // sub-resources land at `<replacement>/<sub.Path>`.
+    for (const auto& sub : reloc->mSubResources) {
+        if (sub.Offset + sub.Size > reloc->mDecompressedData.size()) continue;
+        std::string archivePath = (*replacement) + "/" + sub.Path;
+        switch (sub.Kind) {
+        case SSB64::SubResourceKind::Vertex: {
+            uint32_t numVtx = sub.Size / 16;
+            WriteVertexSubResource(archivePath,
+                                    reloc->mDecompressedData.data() + sub.Offset,
+                                    numVtx);
+            break;
+        }
+        // Future: TextureBytes, TextureU16, DisplayList, Matrix
+        }
+    }
+
     return std::nullopt;
 }
 
@@ -257,9 +340,34 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
         }
     }
 
+    // --- Phase 1a: carve Vertex sub-resources from canonical extents ---
+    // Pass-2 (segment-0x0E DL refs) and the chain-walker both already pushed
+    // Vertex extents during the byteswap passes. Dedupe by start offset (a
+    // single vertex array can be referenced from multiple G_VTX cmds), pick
+    // the largest size for each unique start, and assign sequential paths.
+    std::vector<SSB64::SubResourceRegion> subResources;
+    if (!canonicalExtents.empty()) {
+        std::map<uint32_t, uint32_t> uniqueVtx; // offset -> max size
+        for (const auto& e : canonicalExtents) {
+            if (e.type != SSB64::CanonicalExtentType::Vertex) continue;
+            auto& slot = uniqueVtx[e.offset];
+            if (e.size > slot) slot = e.size;
+        }
+        size_t idx = 0;
+        for (const auto& kv : uniqueVtx) {
+            SSB64::SubResourceRegion sub;
+            sub.Offset = kv.first;
+            sub.Size = kv.second;
+            sub.Kind = SSB64::SubResourceKind::Vertex;
+            sub.Path = "vtx_" + std::to_string(idx++);
+            subResources.push_back(sub);
+        }
+    }
+
     return std::make_shared<SSB64::RelocData>(
         fileId,
         std::move(internSlots), std::move(externSlots),
+        std::move(subResources),
         std::move(decompressed),
         std::move(canonicalExtents), isFigatree);
 }
