@@ -4,11 +4,13 @@
 #include "Companion.h"
 #include "archive/BinaryWrapper.h"
 #include "spdlog/spdlog.h"
+#include "strhash64/StrHash64.h"
 
 #include <iomanip>
 #include <map>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 extern "C" {
 #include <libvpk0/vpk0.h>
@@ -108,16 +110,119 @@ ExportResult SSB64::RelocCodeExporter::Export(std::ostream& write,
 //   <0x40-byte OTR header (DisplayList, version 0)>
 //   u8   ucode  (UcodeHandlers — ssb64 uses 4 = ucode_f3dex2)
 //   pad  to next 8-byte boundary
-//   repeat: 8-byte cmds (w0,w1) until G_ENDDL
+//   repeat: 8-byte cmds (w0,w1) until G_ENDDL, with OTR-expanded cmds
+//          (G_VTX_OTR_HASH etc) followed by an 8-byte hash payload
 //
-// Phase 1c-1: cmd bytes are copied verbatim from the canonical-LE blob —
-// no OTR-style hash expansion (G_VTX_OTR_HASH / G_SETTIMG_OTR_HASH / etc).
-// That means the resulting DLs reference vertex / texture data through
-// the same chain-token addresses the main blob does, not through the
-// Vtx/Tex sub-resources from 1a/1b. Useful as a metadata anchor; full
-// modder override of mesh data still requires the Phase 1c-2/-3/-4
-// passes that rewrite per-cmd targets to segment-0x06 paths.
-static constexpr uint8_t kUcodeF3DEX2 = 4;
+// Phase 1c-2: G_VTX cmds whose target lands in a known Vtx sub-resource
+// get rewritten to gsSPVertexOTR(offset_in_sub, n, dest) + 8-byte CRC64
+// hash of the sub-resource path. The rest of the DL is copied verbatim;
+// G_SETTIMG / G_DL / G_MTX rewriting comes in 1c-3/-4/-5.
+static constexpr uint8_t  kUcodeF3DEX2     = 4;
+static constexpr uint8_t  kGBI_VTX         = 0x01;
+static constexpr uint8_t  kGBI_VTX_OTR     = 0x32;  // G_VTX_OTR_HASH
+static constexpr uint8_t  kFileSegmentId   = 0x0E;
+
+static inline uint32_t LoadU32LE(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void AppendU32LE(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back((uint8_t)(v & 0xFF));
+    buf.push_back((uint8_t)((v >> 8) & 0xFF));
+    buf.push_back((uint8_t)((v >> 16) & 0xFF));
+    buf.push_back((uint8_t)((v >> 24) & 0xFF));
+}
+
+// Walk the DL bytes [dlStart, dlStart+dlSize), build a new cmd stream that
+// substitutes G_VTX_OTR_HASH for any G_VTX whose target maps to a Vtx
+// sub-resource. Returns the rewritten bytes (>= dlSize).
+static std::vector<uint8_t> RewriteDisplayListCmds(
+    const uint8_t* fileData, uint32_t /*fileSize*/,
+    uint32_t dlStart, uint32_t dlSize,
+    const std::string& bundlePath,
+    const std::unordered_map<uint32_t, uint32_t>& slotToTarget,
+    const std::vector<SSB64::SubResourceRegion>& subResources) {
+
+    // Build a Vtx sub-region table once. Linear scan per cmd is fine — the
+    // typical bundle has fewer than ~50 vtx sub-resources.
+    std::vector<const SSB64::SubResourceRegion*> vtxSubs;
+    for (const auto& sub : subResources) {
+        if (sub.Kind == SSB64::SubResourceKind::Vertex) {
+            vtxSubs.push_back(&sub);
+        }
+    }
+    auto findVtxSub = [&](uint32_t targetOff) -> const SSB64::SubResourceRegion* {
+        for (const auto* sub : vtxSubs) {
+            if (targetOff >= sub->Offset && targetOff < sub->Offset + sub->Size) {
+                return sub;
+            }
+        }
+        return nullptr;
+    };
+
+    std::vector<uint8_t> rewritten;
+    rewritten.reserve(dlSize + dlSize / 4); // upper bound
+
+    uint32_t cmdOff = 0;
+    while (cmdOff + 8 <= dlSize) {
+        uint32_t w0 = LoadU32LE(fileData + dlStart + cmdOff);
+        uint32_t w1 = LoadU32LE(fileData + dlStart + cmdOff + 4);
+        uint8_t opcode = static_cast<uint8_t>(w0 >> 24);
+        bool rewrote = false;
+
+        if (opcode == kGBI_VTX) {
+            uint32_t target = 0;
+            bool haveTarget = false;
+
+            // Segment-0x0E reference (resolved at extraction by pass-2).
+            if (((w1 >> 24) & 0xFF) == kFileSegmentId) {
+                target = w1 & 0x00FFFFFFu;
+                haveTarget = true;
+            } else {
+                // Otherwise the cmd's w1 is a chain slot — its byte offset
+                // within the file is dlStart + cmdOff + 4. The chain walker
+                // recorded what target_offset that slot resolves to.
+                uint32_t slotByteOff = dlStart + cmdOff + 4;
+                auto it = slotToTarget.find(slotByteOff);
+                if (it != slotToTarget.end()) {
+                    target = it->second;
+                    haveTarget = true;
+                }
+            }
+
+            if (haveTarget) {
+                if (auto sub = findVtxSub(target)) {
+                    uint32_t offsetInSub = target - sub->Offset;
+                    // Replace opcode byte with G_VTX_OTR_HASH; preserve n
+                    // (bits 12-19) and dest_end (bits 1-7) from the original
+                    // w0. The LUS interpreter reads these the same way.
+                    uint32_t newW0 = (static_cast<uint32_t>(kGBI_VTX_OTR) << 24)
+                                   | (w0 & 0x00FFFFFFu);
+                    uint32_t newW1 = offsetInSub;
+
+                    std::string fullPath = bundlePath + "/" + sub->Path;
+                    uint64_t hash = CRC64(fullPath.c_str());
+                    uint32_t hashHi = static_cast<uint32_t>(hash >> 32);
+                    uint32_t hashLo = static_cast<uint32_t>(hash & 0xFFFFFFFFu);
+
+                    AppendU32LE(rewritten, newW0);
+                    AppendU32LE(rewritten, newW1);
+                    AppendU32LE(rewritten, hashHi);
+                    AppendU32LE(rewritten, hashLo);
+                    rewrote = true;
+                }
+            }
+        }
+
+        if (!rewrote) {
+            AppendU32LE(rewritten, w0);
+            AppendU32LE(rewritten, w1);
+        }
+        cmdOff += 8;
+    }
+    return rewritten;
+}
 
 static void WriteDisplayListSubResource(const std::string& archivePath,
                                          const uint8_t* dlBytes,
@@ -277,6 +382,16 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
 
     writer.Finish(write);
 
+    // Build chain-slot byte-offset lookup once. Used by the DL rewriter to
+    // resolve cmd w1's target when w1 holds chain encoding (the common case
+    // for ssb64 model DLs whose vertex / texture pointers come from runtime
+    // chain rewrites rather than segment-0x0E in-file references).
+    std::unordered_map<uint32_t, uint32_t> slotToTarget;
+    slotToTarget.reserve(reloc->mInternSlots.size());
+    for (const auto& s : reloc->mInternSlots) {
+        slotToTarget.emplace(s.slotOffset, s.targetOffset);
+    }
+
     // Emit each sub-resource as a separate archive entry. The bundle's main
     // entry is what the parent Companion writer will store under `replacement`;
     // sub-resources land at `<replacement>/<sub.Path>`.
@@ -294,9 +409,21 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
         case SSB64::SubResourceKind::TextureU16:
             WriteTextureSubResource(archivePath, subData, sub.Size, /*isU16=*/true);
             break;
-        case SSB64::SubResourceKind::DisplayList:
-            WriteDisplayListSubResource(archivePath, subData, sub.Size);
+        case SSB64::SubResourceKind::DisplayList: {
+            // Phase 1c-2: rewrite G_VTX cmds that point at known Vtx
+            // sub-resources to the OTR hash form. Other cmds copy verbatim.
+            auto rewritten = RewriteDisplayListCmds(
+                reloc->mDecompressedData.data(),
+                static_cast<uint32_t>(reloc->mDecompressedData.size()),
+                sub.Offset, sub.Size,
+                *replacement,
+                slotToTarget,
+                reloc->mSubResources);
+            WriteDisplayListSubResource(archivePath,
+                                         rewritten.data(),
+                                         static_cast<uint32_t>(rewritten.size()));
             break;
+        }
         // Future: Matrix
         }
     }
