@@ -6,6 +6,7 @@
 #include "spdlog/spdlog.h"
 #include "strhash64/StrHash64.h"
 
+#include <algorithm>
 #include <iomanip>
 #include <map>
 #include <optional>
@@ -249,21 +250,40 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
             if (auto target = resolveTarget()) {
                 if (auto sub = findVtxSub(*target)) {
                     uint32_t offsetInSub = *target - sub->Offset;
-                    // Replace opcode byte with G_VTX_OTR_HASH; preserve n
-                    // (bits 12-19) and dest_end (bits 1-7) from the original
-                    // w0. The LUS interpreter reads these the same way.
-                    uint32_t newW0 = (static_cast<uint32_t>(kGBI_VTX_OTR) << 24)
-                                   | (w0 & 0x00FFFFFFu);
-                    uint32_t newW1 = offsetInSub;
+                    // Validate that the cmd's full dispatch range fits
+                    // inside the sub-resource. ASan caught this case at
+                    // libultraship interpreter.cpp:2268: a chain-driven
+                    // G_VTX whose extent was rejected by ChainFixupVertex's
+                    // strict validation (e.g. content sanity check failed)
+                    // leaves the sub-resource undersized, but Phase 1c-2's
+                    // findVtxSub still returns it as a hit. Without this
+                    // check the OTR-rewritten cmd dispatches more vertices
+                    // than the buffer holds and reads past its end.
+                    // Fall through to the seg-0x0E substitution path
+                    // (handled in the !rewrote branch below) when the
+                    // dispatch overruns; the runtime then resolves through
+                    // the parent bundle's ram_dst where the chain walker's
+                    // tokenization already covers the full dispatch range.
+                    uint32_t numVtx = (w0 >> 12) & 0xFFu;
+                    uint32_t dispatchBytes = numVtx * 16u;
+                    if (offsetInSub + dispatchBytes <= sub->Size) {
+                        // Replace opcode byte with G_VTX_OTR_HASH; preserve n
+                        // (bits 12-19) and dest_end (bits 1-7) from the
+                        // original w0. The LUS interpreter reads these the
+                        // same way.
+                        uint32_t newW0 = (static_cast<uint32_t>(kGBI_VTX_OTR) << 24)
+                                       | (w0 & 0x00FFFFFFu);
+                        uint32_t newW1 = offsetInSub;
 
-                    std::string fullPath = bundlePath + "/" + sub->Path;
-                    uint64_t hash = CRC64(fullPath.c_str());
+                        std::string fullPath = bundlePath + "/" + sub->Path;
+                        uint64_t hash = CRC64(fullPath.c_str());
 
-                    AppendU32LE(rewritten, newW0);
-                    AppendU32LE(rewritten, newW1);
-                    AppendU32LE(rewritten, static_cast<uint32_t>(hash >> 32));
-                    AppendU32LE(rewritten, static_cast<uint32_t>(hash & 0xFFFFFFFFu));
-                    rewrote = true;
+                        AppendU32LE(rewritten, newW0);
+                        AppendU32LE(rewritten, newW1);
+                        AppendU32LE(rewritten, static_cast<uint32_t>(hash >> 32));
+                        AppendU32LE(rewritten, static_cast<uint32_t>(hash & 0xFFFFFFFFu));
+                        rewrote = true;
+                    }
                 }
             }
         } else if (opcode == kGBI_SETTIMG) {
@@ -801,47 +821,103 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
     // the largest size for each unique start, and assign sequential paths.
     std::vector<SSB64::SubResourceRegion> subResources;
     if (!canonicalExtents.empty()) {
-        // Phase 1a — Vtx
-        std::map<uint32_t, uint32_t> uniqueVtx; // offset -> max size
+        // Helper: merge a list of [start, end) byte ranges into the
+        // smallest set of disjoint covering ranges. Two ranges that
+        // overlap or touch are coalesced. This is the load-bearing fix
+        // for the Phase 1a vertex-stretching bug: a G_VTX cmd can
+        // dispatch vertices starting at a non-zero offsetInSub, and if
+        // the sub-resource at that offset is too small (because another
+        // cmd at a slightly-higher start offset got its own undersized
+        // sub-resource) the runtime reads past the buffer end. ASan
+        // catch (libultraship/src/fast/interpreter.cpp:2268, GfxSpVertex).
+        // Merging overlapping extents into a single sub-resource keeps
+        // findVtxSub's first-match behavior correct: any cmd whose
+        // (target, n*16) range falls inside the merged sub.Offset/Size
+        // window can dispatch without OOB.
+        auto mergeRanges = [](const std::vector<std::pair<uint32_t, uint32_t>>& in) {
+            std::vector<std::pair<uint32_t, uint32_t>> sorted = in;
+            std::sort(sorted.begin(), sorted.end());
+            std::vector<std::pair<uint32_t, uint32_t>> out;
+            for (const auto& r : sorted) {
+                if (!out.empty() && r.first <= out.back().second) {
+                    out.back().second = std::max(out.back().second, r.second);
+                } else {
+                    out.push_back(r);
+                }
+            }
+            return out;
+        };
+
+        // Phase 1a — Vtx (with overlap merge)
+        std::vector<std::pair<uint32_t, uint32_t>> vtxRanges;
         for (const auto& e : canonicalExtents) {
             if (e.type != SSB64::CanonicalExtentType::Vertex) continue;
-            auto& slot = uniqueVtx[e.offset];
-            if (e.size > slot) slot = e.size;
+            vtxRanges.push_back({e.offset, e.offset + e.size});
         }
+        auto vtxMerged = mergeRanges(vtxRanges);
         size_t vtxIdx = 0;
-        for (const auto& kv : uniqueVtx) {
+        for (const auto& r : vtxMerged) {
             SSB64::SubResourceRegion sub;
-            sub.Offset = kv.first;
-            sub.Size = kv.second;
+            sub.Offset = r.first;
+            sub.Size = r.second - r.first;
             sub.Kind = SSB64::SubResourceKind::Vertex;
             sub.Path = "vtx_" + std::to_string(vtxIdx++);
             subResources.push_back(sub);
         }
 
         // Phase 1b — Textures (TextureBytes for 4b/8b/32b, TextureU16 for
-        // 16b / palette). If both kinds collide on the same offset (rare —
-        // would mean the same address served as two different texture
-        // formats across different SETTIMG/LOADBLOCK pairs), the larger
-        // extent wins on size and the most recent kind wins. Phase 1c will
-        // disambiguate from real cmd context.
-        struct TexExt { uint32_t size; SSB64::CanonicalExtentType type; };
-        std::map<uint32_t, TexExt> uniqueTex;
+        // 16b / palette). Merge overlapping ranges separately per kind,
+        // then resolve cross-kind overlaps by keeping the kind that
+        // dominates on byte coverage (typically TextureBytes for 4b/8b
+        // wins over a smaller TextureU16 palette at the same address).
+        std::vector<std::pair<uint32_t, uint32_t>> texBytesRanges;
+        std::vector<std::pair<uint32_t, uint32_t>> texU16Ranges;
         for (const auto& e : canonicalExtents) {
-            if (e.type != SSB64::CanonicalExtentType::TextureBytes &&
-                e.type != SSB64::CanonicalExtentType::TextureU16) {
-                continue;
+            if (e.type == SSB64::CanonicalExtentType::TextureBytes) {
+                texBytesRanges.push_back({e.offset, e.offset + e.size});
+            } else if (e.type == SSB64::CanonicalExtentType::TextureU16) {
+                texU16Ranges.push_back({e.offset, e.offset + e.size});
             }
-            auto it = uniqueTex.find(e.offset);
-            if (it == uniqueTex.end() || e.size > it->second.size) {
-                uniqueTex[e.offset] = {e.size, e.type};
+        }
+        auto texBytesMerged = mergeRanges(texBytesRanges);
+        auto texU16Merged = mergeRanges(texU16Ranges);
+        struct TexEmit {
+            uint32_t offset;
+            uint32_t size;
+            SSB64::CanonicalExtentType type;
+        };
+        std::vector<TexEmit> texEmits;
+        for (const auto& r : texBytesMerged) {
+            texEmits.push_back({r.first, r.second - r.first,
+                                SSB64::CanonicalExtentType::TextureBytes});
+        }
+        for (const auto& r : texU16Merged) {
+            texEmits.push_back({r.first, r.second - r.first,
+                                SSB64::CanonicalExtentType::TextureU16});
+        }
+        // Resolve cross-kind overlaps: keep the larger range, drop the
+        // smaller one. (Phase 1c's cmd-context-aware texture rewriter
+        // selects format from the actual G_SETTIMG cmd; the sub-resource
+        // size just needs to cover the byte range.)
+        std::sort(texEmits.begin(), texEmits.end(),
+                  [](const TexEmit& a, const TexEmit& b) { return a.offset < b.offset; });
+        std::vector<TexEmit> texDeduped;
+        for (const auto& e : texEmits) {
+            if (!texDeduped.empty() &&
+                e.offset < texDeduped.back().offset + texDeduped.back().size) {
+                if (e.size > texDeduped.back().size) {
+                    texDeduped.back() = e;
+                }
+            } else {
+                texDeduped.push_back(e);
             }
         }
         size_t texIdx = 0;
-        for (const auto& kv : uniqueTex) {
+        for (const auto& e : texDeduped) {
             SSB64::SubResourceRegion sub;
-            sub.Offset = kv.first;
-            sub.Size = kv.second.size;
-            sub.Kind = (kv.second.type == SSB64::CanonicalExtentType::TextureU16)
+            sub.Offset = e.offset;
+            sub.Size = e.size;
+            sub.Kind = (e.type == SSB64::CanonicalExtentType::TextureU16)
                 ? SSB64::SubResourceKind::TextureU16
                 : SSB64::SubResourceKind::TextureBytes;
             sub.Path = "tex_" + std::to_string(texIdx++);
