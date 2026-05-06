@@ -712,13 +712,32 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
 
     // --- Phase 1c-4 sub-DL discovery ---
     // Top-level DL roots came from chain entries (chain walker). Their cmd
-    // streams may call sub-DLs via in-DL `G_DL seg=0x0E offset` references —
-    // pass-2 G_DL detection was disabled for being too noisy in isolation,
-    // but BFS-ing through known DL roots gives unambiguous context: any
-    // G_DL inside a real DL is itself a real sub-DL. Keep walking until no
-    // new targets surface, then merge the discovered sub-DLs into
-    // canonicalExtents so dedupe + sub-resource emission picks them up.
+    // streams may call sub-DLs via two encodings:
+    //
+    //   (a) `G_DL seg=0x0E offset` — direct in-file segment reference. w1's
+    //       high byte is 0x0E, low 24 bits are the byte offset.
+    //   (b) Chain-encoded slot: when the original ROM stored a G_DL whose
+    //       target was assembled by the chain encoder, w1 carries the on-
+    //       disk encoding `(next_word << 16) | wordsNum`. high byte is the
+    //       top of the next-pointer (almost never 0x0E by coincidence) so
+    //       the seg-0x0E filter alone misses every (b) case. Cross-check
+    //       the slot's byte offset against the chain walker's InternSlots —
+    //       if it's a known chain slot, the target is `targetOffset`.
+    //
+    // Without (b) handling, sub-DLs reached via chain-encoded G_DL refs
+    // never get emitted as sub-resources, so layered .o2r modder overrides
+    // can't replace them and the rewriter falls through to a seg-0x0E
+    // substitution that round-trips through the parent ram_dst at runtime.
     {
+        // Build slot-byte-offset → target-byte-offset map for chain-encoded
+        // G_DL detection. Reused below by RewriteDisplayListCmds via local
+        // copy; kept here as a separate map to keep the BFS self-contained.
+        std::unordered_map<uint32_t, uint32_t> bfsSlotToTarget;
+        bfsSlotToTarget.reserve(internSlots.size());
+        for (const auto& s : internSlots) {
+            bfsSlotToTarget.emplace(s.slotOffset, s.targetOffset);
+        }
+
         std::set<uint32_t> known;
         std::vector<SSB64::CanonicalExtent> queue;
         for (const auto& e : canonicalExtents) {
@@ -742,19 +761,31 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
                             | ((uint32_t)decompressed[off+7] << 24);
                 uint8_t op = (uint8_t)(w0 >> 24);
                 if (op == 0xDE) {  // G_DL
+                    uint32_t target = UINT32_MAX;
                     if (((w1 >> 24) & 0xFFu) == 0x0Eu) {
-                        uint32_t target = w1 & 0x00FFFFFFu;
-                        if (target < decompressed.size() &&
-                            known.insert(target).second) {
-                            size_t dlSize = SSB64::WalkDLLength(
-                                decompressed.data(), decompressed.size(), target);
-                            if (dlSize > 0) {
-                                SSB64::CanonicalExtent ce{
-                                    target, (uint32_t)dlSize,
-                                    SSB64::CanonicalExtentType::DisplayList};
-                                canonicalExtents.push_back(ce);
-                                queue.push_back(ce);
-                            }
+                        // Path (a): direct seg-0x0E + offset.
+                        target = w1 & 0x00FFFFFFu;
+                    } else {
+                        // Path (b): chain-encoded slot. The cmd's w1 byte
+                        // position is at off+4 within the parent file; if
+                        // it's a known chain slot, follow the resolved
+                        // target.
+                        auto it = bfsSlotToTarget.find(static_cast<uint32_t>(off + 4));
+                        if (it != bfsSlotToTarget.end()) {
+                            target = it->second;
+                        }
+                    }
+                    if (target != UINT32_MAX &&
+                        target < decompressed.size() &&
+                        known.insert(target).second) {
+                        size_t dlSize = SSB64::WalkDLLength(
+                            decompressed.data(), decompressed.size(), target);
+                        if (dlSize > 0) {
+                            SSB64::CanonicalExtent ce{
+                                target, (uint32_t)dlSize,
+                                SSB64::CanonicalExtentType::DisplayList};
+                            canonicalExtents.push_back(ce);
+                            queue.push_back(ce);
                         }
                     }
                 }
