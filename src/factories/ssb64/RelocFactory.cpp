@@ -1,4 +1,5 @@
 #include "RelocFactory.h"
+#include "RelocByteSwap.h"
 
 #include "Companion.h"
 #include "spdlog/spdlog.h"
@@ -11,7 +12,7 @@ extern "C" {
 }
 
 // ============================================================================
-//  Torch → .o2r binary export
+//  Torch → .o2r binary export — RelocFile resource v1
 // ============================================================================
 //
 //  Binary format written into the .o2r archive (after the 0x40-byte LUS header):
@@ -21,8 +22,16 @@ extern "C" {
 //    u16  reloc_extern_offset      (word offset, 0xFFFF = none)
 //    u32  num_extern_file_ids
 //    u16[num_extern_file_ids]  extern_file_ids
+//    u8   is_figatree              (1 if the fighter-figatree halfswap was applied)
+//    u32  num_canonical_extents
+//    repeat: u32 offset, u32 size, u8 type   (see CanonicalExtentType)
 //    u32  decompressed_data_size   (bytes)
-//    u8[decompressed_data_size]  decompressed_data
+//    u8[decompressed_data_size]  decompressed_data  (canonical host-LE)
+//
+//  Phase 0a (this version): the data is post pass-1 BSWAP32, post pass-2
+//  DL-aware targeted fixups, and (for figatree bundles only) post u16
+//  halfswap of every non-chain-slot word. The reloc chain encoding is
+//  preserved unchanged so the port's load-time chain walker still works.
 //
 // ============================================================================
 
@@ -92,7 +101,7 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
     auto reloc = std::static_pointer_cast<SSB64::RelocData>(raw);
     auto writer = LUS::BinaryWriter();
 
-    WriteHeader(writer, Torch::ResourceType::SSB64Reloc, 0);
+    WriteHeader(writer, Torch::ResourceType::SSB64Reloc, /*version=*/1);
 
     writer.Write(reloc->mFileId);
     writer.Write(reloc->mRelocInternOffset);
@@ -101,6 +110,15 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
     writer.Write((uint32_t)reloc->mExternFileIds.size());
     for (uint16_t id : reloc->mExternFileIds) {
         writer.Write(id);
+    }
+
+    writer.Write((uint8_t)(reloc->mIsFigatree ? 1 : 0));
+
+    writer.Write((uint32_t)reloc->mCanonicalExtents.size());
+    for (const auto& ext : reloc->mCanonicalExtents) {
+        writer.Write(ext.offset);
+        writer.Write(ext.size);
+        writer.Write((uint8_t)ext.type);
     }
 
     writer.Write((uint32_t)reloc->mDecompressedData.size());
@@ -202,7 +220,35 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
         }
     }
 
+    // --- Phase 0a: eager byte-swap + figatree halfswap ---
+    // Pass 1 (blanket BSWAP32) and Pass 2 (DL-aware texture/vertex fixup) move
+    // out of the runtime bridge. The data emitted into the .o2r is now in
+    // canonical host byte order; canonicalExtents records the byte ranges
+    // touched so the port can register them as already-fixed.
+    auto canonicalExtents = SSB64::RelocByteSwapBlob(decompressed.data(),
+                                                      decompressed.size());
+
+    // Figatree files (fighter animations / submotions / SCExplainMain) need
+    // an additional u16-halfswap applied to every non-chain-slot word so the
+    // game's u16-pair reads through u32 casts produce the original BE-ordered
+    // values on a little-endian host. Detect via the bundle's virtual path.
+    bool isFigatree = false;
+    auto vpathNode = node["vpath"];
+    if (vpathNode.IsDefined() && vpathNode.IsScalar()) {
+        std::string vpath = vpathNode.as<std::string>();
+        if (SSB64::RelocIsFigatreeBundle(vpath)) {
+            isFigatree = true;
+            auto figExtents = SSB64::RelocFigatreeHalfswap(
+                decompressed.data(), decompressed.size(),
+                relocIntern, relocExtern);
+            for (auto& e : figExtents) {
+                canonicalExtents.push_back(e);
+            }
+        }
+    }
+
     return std::make_shared<SSB64::RelocData>(
         fileId, relocIntern, relocExtern,
-        std::move(externFileIds), std::move(decompressed));
+        std::move(externFileIds), std::move(decompressed),
+        std::move(canonicalExtents), isFigatree);
 }
