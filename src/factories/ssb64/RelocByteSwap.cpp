@@ -8,11 +8,14 @@ namespace SSB64 {
 // F3DEX2 GBI opcodes (mirrors port/bridge/lbreloc_byteswap.cpp:642-647)
 namespace {
 constexpr uint8_t GBI_VTX        = 0x01;
+constexpr uint8_t GBI_MTX        = 0xDA;
 constexpr uint8_t GBI_DL         = 0xDE;
 constexpr uint8_t GBI_ENDDL      = 0xDF;
 constexpr uint8_t GBI_SETTIMG    = 0xFD;
 constexpr uint8_t GBI_LOADBLOCK  = 0xF3;
 constexpr uint8_t GBI_LOADTLUT   = 0xF0;
+
+constexpr uint32_t kMtxBytes = 64;  // F3DEX2 Mtx is fixed-size 4x4
 
 constexpr uint8_t G_IM_SIZ_4b    = 0;
 constexpr uint8_t G_IM_SIZ_8b    = 1;
@@ -175,6 +178,21 @@ void ScanDisplayLists(const uint32_t* words, size_t numWords, size_t fileSize,
         // strict enough to catch real DL roots; sub-DLs reached via in-DL
         // segment-0x0E G_DL cmds get sub-resources via Phase 1c-2/-3+
         // command rewriting that already has the parent DL's context.
+
+        case GBI_MTX: {
+            // F3DEX2 G_MTX has param flags in w0 low byte; bytes 16-23 of
+            // w0 must be zero. Validate strictly to avoid false positives
+            // from random structure words.
+            if ((w0 & 0x00FFFF00u) != 0) break;
+            uint8_t  seg    = (w1 >> 24) & 0xFF;
+            uint32_t offset = w1 & 0x00FFFFFF;
+            if (seg == FILE_SEGMENT_ID &&
+                static_cast<size_t>(offset) + kMtxBytes <= fileSize) {
+                regions.push_back({offset, kMtxBytes,
+                                   CanonicalExtentType::Matrix});
+            }
+            break;
+        }
 
         default:
             break;
@@ -465,6 +483,13 @@ void TryChainFixup(uint8_t* fileBase, size_t fileSize,
     } else if (opcode == GBI_DL) {
         if ((slotByteOff & 0x7) != 4) return;  // packed-cmd alignment guard
         ChainRecordDL(fileBase, fileSize, targetByteOff, w0, ctx);
+    } else if (opcode == GBI_MTX) {
+        if ((slotByteOff & 0x7) != 4) return;  // packed-cmd alignment guard
+        // Strict G_MTX: w0[16:23] must be zero (only param flags in low byte).
+        if ((w0 & 0x00FFFF00u) != 0) return;
+        if (static_cast<size_t>(targetByteOff) + kMtxBytes > fileSize) return;
+        ctx.extents.push_back({targetByteOff, kMtxBytes,
+                               CanonicalExtentType::Matrix});
     }
 }
 

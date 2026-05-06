@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -106,6 +107,28 @@ ExportResult SSB64::RelocCodeExporter::Export(std::ostream& write,
 //  Binary exporter (writes into .o2r archive)
 // ----------------------------------------------------------------------------
 
+// Emit one Fast::Matrix sub-resource directly into the current archive.
+// LUS's MatrixFactory binary format is 16 little-endian int32 words
+// (Mtx_t = int[4][4]). Pass-1 BSWAP32 of the file's 64-byte ROM matrix
+// already produces this exact layout: each pair of adjacent N64 int16
+// values (intPart[i][2k], intPart[i][2k+1]) ends up packed as one LE int32
+// equal to `(intPart[i][2k] << 16) | intPart[i][2k+1]`, which is what
+// Torch's standalone MtxBinaryExporter writes. So copying the 64 canonical
+// bytes verbatim is byte-equivalent to a from-scratch encode.
+static void WriteMatrixSubResource(const std::string& archivePath,
+                                    const uint8_t* mtxBytes) {
+    LUS::BinaryWriter w;
+    BaseExporter::WriteHeader(w, Torch::ResourceType::Matrix, /*version=*/0);
+    w.Write((char*)mtxBytes, 64);
+
+    std::ostringstream stream;
+    w.Finish(stream);
+    auto str = stream.str();
+    Companion::Instance->GetCurrentWrapper()->AddFile(
+        archivePath,
+        std::vector<char>(str.begin(), str.end()));
+}
+
 // Emit one Fast::DisplayList sub-resource directly into the current archive.
 // The LUS DisplayListFactory binary format is:
 //   <0x40-byte OTR header (DisplayList, version 0)>
@@ -120,9 +143,11 @@ ExportResult SSB64::RelocCodeExporter::Export(std::ostream& write,
 // G_SETTIMG / G_DL / G_MTX rewriting comes in 1c-3/-4/-5.
 static constexpr uint8_t  kUcodeF3DEX2     = 4;
 static constexpr uint8_t  kGBI_VTX         = 0x01;
+static constexpr uint8_t  kGBI_MTX         = 0xDA;
 static constexpr uint8_t  kGBI_SETTIMG     = 0xFD;
 static constexpr uint8_t  kGBI_DL          = 0xDE;
 static constexpr uint8_t  kGBI_VTX_OTR     = 0x32;  // G_VTX_OTR_HASH
+static constexpr uint8_t  kGBI_MTX_OTR     = 0x36;  // G_MTX_OTR
 static constexpr uint8_t  kGBI_SETTIMG_OTR = 0x20;  // G_SETTIMG_OTR_HASH
 static constexpr uint8_t  kGBI_DL_OTR      = 0x31;  // G_DL_OTR_HASH
 static constexpr uint8_t  kFileSegmentId   = 0x0E;
@@ -154,6 +179,7 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
     std::vector<const SSB64::SubResourceRegion*> vtxSubs;
     std::vector<const SSB64::SubResourceRegion*> texSubs;
     std::vector<const SSB64::SubResourceRegion*> dlSubs;
+    std::vector<const SSB64::SubResourceRegion*> mtxSubs;
     for (const auto& sub : subResources) {
         if (sub.Kind == SSB64::SubResourceKind::Vertex) vtxSubs.push_back(&sub);
         else if (sub.Kind == SSB64::SubResourceKind::TextureBytes ||
@@ -161,6 +187,8 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
             texSubs.push_back(&sub);
         } else if (sub.Kind == SSB64::SubResourceKind::DisplayList) {
             dlSubs.push_back(&sub);
+        } else if (sub.Kind == SSB64::SubResourceKind::Matrix) {
+            mtxSubs.push_back(&sub);
         }
     }
     auto findVtxSub = [&](uint32_t targetOff) -> const SSB64::SubResourceRegion* {
@@ -185,6 +213,12 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
         // don't get rewritten (rare and dangerous to retarget).
         for (const auto* sub : dlSubs) {
             if (targetOff == sub->Offset) return sub;
+        }
+        return nullptr;
+    };
+    auto findMtxSub = [&](uint32_t targetOff) -> const SSB64::SubResourceRegion* {
+        for (const auto* sub : mtxSubs) {
+            if (targetOff == sub->Offset) return sub;  // Mtx always 64-byte
         }
         return nullptr;
     };
@@ -273,6 +307,26 @@ static std::vector<uint8_t> RewriteDisplayListCmds(
                         AppendU32LE(rewritten, static_cast<uint32_t>(hash & 0xFFFFFFFFu));
                         rewrote = true;
                     }
+                }
+            }
+        } else if (opcode == kGBI_MTX) {
+            if (auto target = resolveTarget()) {
+                if (auto sub = findMtxSub(*target)) {
+                    // Replace opcode byte with G_MTX_OTR; preserve params
+                    // (low 8 bits of w0) which the LUS handler reads via
+                    // C0(0, 8) ^ G_MTX_PUSH.
+                    uint32_t newW0 = (static_cast<uint32_t>(kGBI_MTX_OTR) << 24)
+                                   | (w0 & 0x00FFFFFFu);
+                    uint32_t newW1 = 0;  // unused for OTR matrix cmd
+
+                    std::string fullPath = bundlePath + "/" + sub->Path;
+                    uint64_t hash = CRC64(fullPath.c_str());
+
+                    AppendU32LE(rewritten, newW0);
+                    AppendU32LE(rewritten, newW1);
+                    AppendU32LE(rewritten, static_cast<uint32_t>(hash >> 32));
+                    AppendU32LE(rewritten, static_cast<uint32_t>(hash & 0xFFFFFFFFu));
+                    rewrote = true;
                 }
             }
         }
@@ -472,8 +526,11 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
             WriteTextureSubResource(archivePath, subData, sub.Size, /*isU16=*/true);
             break;
         case SSB64::SubResourceKind::DisplayList: {
-            // Phase 1c-2: rewrite G_VTX cmds that point at known Vtx
-            // sub-resources to the OTR hash form. Other cmds copy verbatim.
+            // Phase 1c-2/-3/-4: rewrite G_VTX, G_SETTIMG, G_DL cmds that
+            // point at known sub-resources to OTR hash forms. Other cmds
+            // copy verbatim. Vertex / texture / sub-DL refs are now
+            // resolved by hash through Ship::ResourceManager rather than
+            // through the chain-token slot in main blob.
             auto rewritten = RewriteDisplayListCmds(
                 reloc->mDecompressedData.data(),
                 static_cast<uint32_t>(reloc->mDecompressedData.size()),
@@ -486,7 +543,9 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
                                          static_cast<uint32_t>(rewritten.size()));
             break;
         }
-        // Future: Matrix
+        case SSB64::SubResourceKind::Matrix:
+            WriteMatrixSubResource(archivePath, subData);
+            break;
         }
     }
 
@@ -741,6 +800,24 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
             sub.Size = kv.second;
             sub.Kind = SSB64::SubResourceKind::DisplayList;
             sub.Path = "dlist_" + std::to_string(dlIdx++);
+            subResources.push_back(sub);
+        }
+
+        // Phase 1d — Matrix. All Mtx are exactly 64 bytes; dedupe by start
+        // offset, ignore reported size (the canonical extent always carries
+        // 64 anyway).
+        std::set<uint32_t> uniqueMtx;
+        for (const auto& e : canonicalExtents) {
+            if (e.type != SSB64::CanonicalExtentType::Matrix) continue;
+            uniqueMtx.insert(e.offset);
+        }
+        size_t mtxIdx = 0;
+        for (uint32_t offset : uniqueMtx) {
+            SSB64::SubResourceRegion sub;
+            sub.Offset = offset;
+            sub.Size = 64;
+            sub.Kind = SSB64::SubResourceKind::Matrix;
+            sub.Path = "mtx_" + std::to_string(mtxIdx++);
             subResources.push_back(sub);
         }
     }

@@ -21,6 +21,7 @@ enum class CanonicalExtentType : uint8_t {
     TextureU16   = 2,  // 16bpp / palette BSWAP32 already done
     Figatree     = 3,  // u16 halfswap already applied to non-chain words (range)
     DisplayList  = 4,  // marker for DL byte range — no per-byte fixup, just extent
+    Matrix       = 5,  // marker for 64-byte Mtx range — pass-1 layout matches LUS
 };
 
 struct CanonicalExtent {
