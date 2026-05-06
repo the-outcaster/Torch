@@ -84,18 +84,38 @@ void RelocWalkAndFixupChains(uint8_t* data, size_t size,
                               std::vector<RelocExternSlot>& outExternSlots,
                               std::vector<CanonicalExtent>& outFixupExtents);
 
+// Phase 2a: detect AObj EVENT32 streams in a figatree-bundle blob.
+//
+// For each chain-resolved candidate target (intern slot target_offset that
+// doesn't already classify as Vtx/Tex/DL/Mtx mesh data), attempt the same
+// two-phase walker the runtime helper port_aobj_event32_unhalfswap_stream
+// uses: validate as native EVENT32, reject if a rotate16-applied probe also
+// validates with >= 2 commands.
+//
+// Returns the u32 word indices (file_byte_offset / 4) of every word that
+// belongs to a validated EVENT32 stream — those words are in EVENT32 native
+// layout already (post-Pass-1 BSWAP32), so they should be EXEMPT from the
+// figatree u16 halfswap. The runtime parser then reads them as u32 commands
+// directly without needing the lazy un-halfswap helper.
+//
+// The blob is read but NOT modified.
+std::vector<uint32_t> RelocCollectEvent32WordIndices(
+    const uint8_t* data, size_t size,
+    const std::vector<RelocInternSlot>& internSlots,
+    const std::vector<CanonicalExtent>& meshExtents);
+
 // Fighter-figatree u16 halfswap.
 // Applies rotate16 to every u32 word in the blob whose byte offset is NOT a
-// chain slot (per the supplied flat slot lists). This preserves the same
-// "halfswap-everything-except-chain-entries" behavior the port-side load-time
-// path used to apply via the figatree_reloc_words array.
+// chain slot AND not part of a validated EVENT32 stream (per the supplied
+// word-index list — pass an empty vector to halfswap blindly as before).
 //
 // Mutates the blob in place. Returns a single Figatree extent spanning the
 // whole file as an informational marker.
 std::vector<CanonicalExtent> RelocFigatreeHalfswap(
     uint8_t* data, size_t size,
     const std::vector<RelocInternSlot>& internSlots,
-    const std::vector<RelocExternSlot>& externSlots);
+    const std::vector<RelocExternSlot>& externSlots,
+    const std::vector<uint32_t>& event32WordIndices);
 
 // Predicate: does this archive path identify a file that needs the figatree
 // halfswap? Mirrors port/bridge/lbreloc_bridge.cpp:portRelocIsFighterFigatreeFile.

@@ -1,6 +1,7 @@
 #include "RelocByteSwap.h"
 
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace SSB64 {
@@ -576,10 +577,281 @@ void RelocWalkAndFixupChains(uint8_t* data, size_t size,
     }
 }
 
+// ---------------------------------------------------------------------------
+// AObj EVENT32 stream detection (Phase 2a)
+//
+// Mirrors port/port_aobj_fixup.cpp's two-phase walker but operates on the
+// post-BSWAP32 file blob at extraction time using byte offsets instead of
+// runtime pointers.
+//
+// AObj joints come in two flavours that share the same chain-relocated
+// pointer slot in the joint header:
+//   - AObjEvent32: command words read as native u32. After Pass-1 BSWAP32
+//                  the bytes are already in the layout the parser wants.
+//   - AObjEvent16: command words plus event payload read as u16 pairs. To
+//                  serve correct u16 access on a LE host the per-word
+//                  rotate16 ("figatree halfswap") is required.
+//
+// The figatree halfswap pass blindly rotate16's every non-chain word. That
+// corrupts EVENT32 streams. The port has lived with this by lazily
+// un-halfswapping each EVENT32 stream at first parser touch — heuristic
+// detection at runtime. This routine does the same heuristic at extraction:
+// for every chain-resolved candidate stream head, walk it as EVENT32 and,
+// if it validates AND a rotate16-applied alternate walk doesn't validate as
+// well (≥2 cmds), record every word index the EVENT32 walk traversed. The
+// halfswap pass then leaves those words alone, so the runtime parser finds
+// the data already in EVENT32 native form and the lazy un-halfswap helper
+// is a no-op.
+namespace {
+
+inline uint32_t e32_opcode(uint32_t cmd) { return (cmd >> 25) & 0x7Fu; }
+inline uint32_t e32_flags(uint32_t cmd)  { return (cmd >> 15) & 0x3FFu; }
+
+inline int popcount_low(uint32_t v, int firstBit, int count) {
+    int c = 0;
+    for (int i = 0; i < count; i++) {
+        if (v & (1u << (firstBit + i))) c++;
+    }
+    return c;
+}
+
+// Long-form figatree animations rarely exceed a few hundred events; 65536
+// u32s = 256 KB of stream data, far beyond any realistic authored
+// animation and well short of "walk forever". Mirrors the runtime cap.
+constexpr int kE32StreamStepLimit = 65536;
+
+struct E32ScanCtx {
+    const uint32_t* words;
+    size_t          numWords;
+    const std::unordered_map<uint32_t, uint32_t>* slotToTarget;
+    uint32_t (*xform)(uint32_t);  // identity for EVENT32-native, rotate16 for swapped probe
+
+    std::vector<uint32_t>        pending;  // word indices visited (only filled if collect=true)
+    std::unordered_set<uint32_t> visited;  // head byte offsets in-progress (recursion guard)
+    int  total_steps    = 0;
+    bool collect        = false;
+    bool follow_recurse = false;
+};
+
+inline uint32_t xform_identity(uint32_t v) { return v; }
+
+bool ScanEvent32(uint32_t headByteOff, E32ScanCtx& ctx);
+
+bool ScanEvent32Recurse(uint32_t slotByteOff, E32ScanCtx& ctx) {
+    if (!ctx.follow_recurse) return true;
+    auto it = ctx.slotToTarget->find(slotByteOff);
+    if (it == ctx.slotToTarget->end()) return true;  // unresolved/extern token, skip
+    return ScanEvent32(it->second, ctx);
+}
+
+bool ScanEvent32(uint32_t headByteOff, E32ScanCtx& ctx) {
+    if ((headByteOff & 3u) != 0) return false;
+    if (headByteOff / 4u >= ctx.numWords) return false;
+    if (!ctx.visited.insert(headByteOff).second) return true;  // already scanning this head
+
+    size_t pos = headByteOff / 4u;
+
+    while (true) {
+        if (++ctx.total_steps > kE32StreamStepLimit) return false;
+        if (pos >= ctx.numWords) return false;
+
+        uint32_t cmd = ctx.xform(ctx.words[pos]);
+        if (ctx.collect) ctx.pending.push_back(static_cast<uint32_t>(pos));
+        pos++;
+
+        uint32_t opcode = e32_opcode(cmd);
+        uint32_t flags  = e32_flags(cmd);
+
+        switch (opcode) {
+        case 0:  /* End */
+            return true;
+
+        case 1:  /* Jump  [token] */
+        case 14: /* SetAnim [token] */
+        {
+            // The slot following the cmd is a chain-resolved pointer. The
+            // chain slot is already protected from halfswap (covered by the
+            // chainMask in RelocFigatreeHalfswap), so don't add to pending.
+            uint32_t slotByteOff = static_cast<uint32_t>(pos * 4u);
+            if (pos >= ctx.numWords) return false;
+            pos++;
+            if (!ScanEvent32Recurse(slotByteOff, ctx)) return false;
+            return true;
+        }
+
+        case 2:  /* Wait */
+        case 12: /* ANIM_CMD_12 */
+        case 15: /* SetFlags */
+        case 16: /* ANIM_CMD_16 */
+            break;
+
+        case 13: /* SetInterp [token] (no recurse) */
+            // Token slot is also a chain slot — chainMask already protects.
+            if (pos >= ctx.numWords) return false;
+            pos++;
+            break;
+
+        case 3: case 4:                      /* SetValBlock, SetVal */
+        case 7:                              /* SetTargetRate */
+        case 8: case 9:                      /* SetVal0RateBlock, SetVal0Rate */
+        case 10: case 11:                    /* SetValAfterBlock, SetValAfter */
+        case 17:                             /* ANIM_CMD_17 */
+        case 18: case 19: case 20: case 21:  /* SetExtVal* (MObj) */
+        {
+            int n = popcount_low(flags, 0, 10);
+            if (n > 10) return false;
+            for (int k = 0; k < n; k++) {
+                if (pos >= ctx.numWords) return false;
+                if (ctx.collect) ctx.pending.push_back(static_cast<uint32_t>(pos));
+                pos++;
+            }
+            break;
+        }
+
+        case 5: case 6:                      /* SetValRate(Block) — value+rate pairs */
+        {
+            int n = popcount_low(flags, 0, 10);
+            if (n > 10) return false;
+            for (int k = 0; k < 2 * n; k++) {
+                if (pos >= ctx.numWords) return false;
+                if (ctx.collect) ctx.pending.push_back(static_cast<uint32_t>(pos));
+                pos++;
+            }
+            break;
+        }
+
+        case 22:  /* ANIM_CMD_22 (MObj) — N u32 from flag bits [0..4] */
+        {
+            int n = popcount_low(flags, 0, 5);
+            if (n > 5) return false;
+            for (int k = 0; k < n; k++) {
+                if (pos >= ctx.numWords) return false;
+                if (ctx.collect) ctx.pending.push_back(static_cast<uint32_t>(pos));
+                pos++;
+            }
+            break;
+        }
+
+        default:
+            return false;  /* invalid opcode — reject the whole stream */
+        }
+    }
+}
+
+bool IsInsideMeshExtent(uint32_t off, const std::vector<CanonicalExtent>& meshExtents) {
+    for (const auto& e : meshExtents) {
+        switch (e.type) {
+        case CanonicalExtentType::Vertex:
+        case CanonicalExtentType::TextureBytes:
+        case CanonicalExtentType::TextureU16:
+        case CanonicalExtentType::DisplayList:
+        case CanonicalExtentType::Matrix:
+            if (off >= e.offset && off < e.offset + e.size) return true;
+            break;
+        case CanonicalExtentType::Figatree:
+            // The whole-file figatree marker — informational, not a
+            // disqualifying region.
+            break;
+        }
+    }
+    return false;
+}
+
+} // anonymous namespace
+
+std::vector<uint32_t> RelocCollectEvent32WordIndices(
+    const uint8_t* data, size_t size,
+    const std::vector<RelocInternSlot>& internSlots,
+    const std::vector<CanonicalExtent>& meshExtents) {
+
+    std::vector<uint32_t> out;
+    if (data == nullptr || size < 8) return out;
+
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(data);
+    size_t numWords = size / 4;
+
+    // Slot byte-offset → target byte-offset map for Jump/SetAnim recursion.
+    // Token slots in EVENT32 streams ARE chain slots, so the target offset
+    // for the recurse comes from the same flat slot list the caller already
+    // built during chain decode.
+    std::unordered_map<uint32_t, uint32_t> slotToTarget;
+    slotToTarget.reserve(internSlots.size());
+    for (const auto& s : internSlots) slotToTarget[s.slotOffset] = s.targetOffset;
+
+    // Build the candidate head set. Every intern slot's target is a
+    // potential stream head, modulo:
+    //   - targets that fall inside an already-classified mesh extent (Vtx,
+    //     Tex, DL, Mtx) — those are not EVENT32 streams.
+    //   - targets outside the file (defensive, shouldn't happen post-chain-walk).
+    std::vector<uint32_t> candidates;
+    candidates.reserve(internSlots.size());
+    {
+        std::unordered_set<uint32_t> seen;
+        for (const auto& s : internSlots) {
+            if (s.targetOffset / 4u >= numWords) continue;
+            if (IsInsideMeshExtent(s.targetOffset, meshExtents)) continue;
+            if (seen.insert(s.targetOffset).second) {
+                candidates.push_back(s.targetOffset);
+            }
+        }
+    }
+
+    std::unordered_set<uint32_t> protectedWords;
+
+    for (uint32_t headOff : candidates) {
+        // Phase 1: walk as native EVENT32 (no recursion — measure validity).
+        E32ScanCtx unswap{};
+        unswap.words          = words;
+        unswap.numWords       = numWords;
+        unswap.slotToTarget   = &slotToTarget;
+        unswap.xform          = xform_identity;
+        unswap.collect        = false;
+        unswap.follow_recurse = false;
+        if (!ScanEvent32(headOff, unswap)) continue;
+
+        // Phase 2: walk same bytes with rotate16 applied (the EVENT16-as-
+        // viewed-by-EVENT32-parser interpretation). If it ALSO validates
+        // and reaches >= 2 commands, the stream is genuinely ambiguous —
+        // leave it to the halfswap pass. Mirrors the runtime walker's
+        // "raw_main.total_steps >= 2 ⇒ reject" heuristic, c6cc310.
+        E32ScanCtx swapped{};
+        swapped.words          = words;
+        swapped.numWords       = numWords;
+        swapped.slotToTarget   = &slotToTarget;
+        swapped.xform          = rotate16;
+        swapped.collect        = false;
+        swapped.follow_recurse = false;
+        bool swapped_valid = ScanEvent32(headOff, swapped);
+        if (swapped_valid && swapped.total_steps >= 2) continue;
+
+        // EVENT32 wins. Re-walk with recursion enabled and pending-collection
+        // on so we capture every word covered by the stream and its
+        // Jump/SetAnim sub-streams.
+        E32ScanCtx full{};
+        full.words          = words;
+        full.numWords       = numWords;
+        full.slotToTarget   = &slotToTarget;
+        full.xform          = xform_identity;
+        full.collect        = true;
+        full.follow_recurse = true;
+        if (!ScanEvent32(headOff, full)) {
+            // Main stream validated but a sub-stream failed — don't
+            // partially protect; reject the whole tree.
+            continue;
+        }
+        for (uint32_t idx : full.pending) protectedWords.insert(idx);
+    }
+
+    out.reserve(protectedWords.size());
+    for (uint32_t idx : protectedWords) out.push_back(idx);
+    return out;
+}
+
 std::vector<CanonicalExtent> RelocFigatreeHalfswap(
     uint8_t* data, size_t size,
     const std::vector<RelocInternSlot>& internSlots,
-    const std::vector<RelocExternSlot>& externSlots) {
+    const std::vector<RelocExternSlot>& externSlots,
+    const std::vector<uint32_t>& event32WordIndices) {
 
     std::vector<CanonicalExtent> extents;
     if (data == nullptr || size < 4) return extents;
@@ -592,18 +864,24 @@ std::vector<CanonicalExtent> RelocFigatreeHalfswap(
     // a chain-encoded value would corrupt the chain decode (which is fine
     // here because Torch already decoded it, but matches the original
     // figatree behavior bit-for-bit).
-    std::vector<uint8_t> chainMask(numWords, 0);
+    std::vector<uint8_t> skipMask(numWords, 0);
     for (const auto& s : internSlots) {
         size_t idx = s.slotOffset / 4;
-        if (idx < numWords) chainMask[idx] = 1;
+        if (idx < numWords) skipMask[idx] = 1;
     }
     for (const auto& s : externSlots) {
         size_t idx = s.slotOffset / 4;
-        if (idx < numWords) chainMask[idx] = 1;
+        if (idx < numWords) skipMask[idx] = 1;
+    }
+    // Phase 2a: EVENT32 stream words also skip halfswap so the runtime
+    // parser reads them as native u32 commands without needing the lazy
+    // un-halfswap helper.
+    for (uint32_t idx : event32WordIndices) {
+        if (idx < numWords) skipMask[idx] = 1;
     }
 
     for (size_t i = 0; i < numWords; i++) {
-        if (chainMask[i] == 0) {
+        if (skipMask[i] == 0) {
             words[i] = rotate16(words[i]);
         }
     }

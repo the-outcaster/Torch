@@ -659,15 +659,24 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
     // an additional u16-halfswap applied to every non-chain-slot word so the
     // game's u16-pair reads through u32 casts produce the original BE-ordered
     // values on a little-endian host. Detect via the bundle's virtual path.
+    //
+    // Phase 2a: before halfswap, scan chain targets for AObj EVENT32 streams.
+    // EVENT32 streams want native u32 access — they must be EXEMPT from the
+    // halfswap. The detection mirrors port/port_aobj_fixup.cpp's two-phase
+    // walker, run once at extraction here instead of lazily per-stream at
+    // first parse on the runtime side.
     bool isFigatree = false;
     auto vpathNode = node["vpath"];
     if (vpathNode.IsDefined() && vpathNode.IsScalar()) {
         std::string vpath = vpathNode.as<std::string>();
         if (SSB64::RelocIsFigatreeBundle(vpath)) {
             isFigatree = true;
+            auto e32Words = SSB64::RelocCollectEvent32WordIndices(
+                decompressed.data(), decompressed.size(),
+                internSlots, canonicalExtents);
             auto figExtents = SSB64::RelocFigatreeHalfswap(
                 decompressed.data(), decompressed.size(),
-                internSlots, externSlots);
+                internSlots, externSlots, e32Words);
             for (auto& e : figExtents) {
                 canonicalExtents.push_back(e);
             }
