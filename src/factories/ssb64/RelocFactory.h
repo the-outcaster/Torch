@@ -17,8 +17,10 @@ static constexpr uint32_t RELOC_DATA_START        = RELOC_TABLE_ROM_ADDR + RELOC
 // Sub-resource kind matches CanonicalExtentType where applicable so the port
 // can route loaded sub-resources to the right LUS factory.
 enum class SubResourceKind : uint8_t {
-    Vertex = 0,
-    // Future: TextureBytes=1, TextureU16=2, DisplayList=4, Matrix=5, ...
+    Vertex       = 0,  // Fast::Vertex (16-byte Vtx records)
+    TextureBytes = 1,  // Fast::Texture, Grayscale8bpp placeholder for 4b/8b/32b
+    TextureU16   = 2,  // Fast::Texture, RGBA16bpp placeholder for 16b / palette
+    // Future: DisplayList=4, Matrix=5, ...
 };
 
 // One byte range inside the bundle's main blob that has been split out as a

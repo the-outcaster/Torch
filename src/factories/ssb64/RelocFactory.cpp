@@ -103,6 +103,50 @@ ExportResult SSB64::RelocCodeExporter::Export(std::ostream& write,
 //  Binary exporter (writes into .o2r archive)
 // ----------------------------------------------------------------------------
 
+// Emit one Fast::Texture sub-resource directly into the current archive.
+// Mirrors the v0 binary format ResourceFactoryBinaryTextureV0::ReadResource
+// expects:
+//   <0x40-byte OTR header (Texture, version 0)>
+//   u32  type             (Fast::TextureType — 2=RGBA16bpp, 6=Grayscale8bpp)
+//   u32  width
+//   u32  height
+//   u32  image_data_size
+//   u8[image_data_size]   image_bytes
+//
+// Phase 1b: width/height are placeholders. The actual G_SETTIMG / G_LOADBLOCK
+// pair that draws the texture knows the real dimensions; until Phase 1c
+// rewrites DL cmds with proper segment-0x06 references, the runtime doesn't
+// load these resources, so the dimensions never get consulted.
+static void WriteTextureSubResource(const std::string& archivePath,
+                                     const uint8_t* texBytes,
+                                     uint32_t sizeBytes,
+                                     bool isU16) {
+    LUS::BinaryWriter w;
+    BaseExporter::WriteHeader(w, Torch::ResourceType::Texture, /*version=*/0);
+
+    constexpr uint32_t kTypeRGBA16bpp    = 2;
+    constexpr uint32_t kTypeGrayscale8bpp = 6;
+    w.Write(isU16 ? kTypeRGBA16bpp : kTypeGrayscale8bpp);
+
+    // Placeholder dims: laid out as a 1-row strip. Phase 1c will substitute
+    // real width/height inferred from the originating G_SETTIMG cmd.
+    uint32_t bpp = isU16 ? 16u : 8u;
+    uint32_t pixels = (sizeBytes * 8u) / bpp;
+    if (pixels == 0) pixels = 1;
+    w.Write(pixels);
+    w.Write((uint32_t)1);
+
+    w.Write(sizeBytes);
+    w.Write((char*)texBytes, sizeBytes);
+
+    std::ostringstream stream;
+    w.Finish(stream);
+    auto str = stream.str();
+    Companion::Instance->GetCurrentWrapper()->AddFile(
+        archivePath,
+        std::vector<char>(str.begin(), str.end()));
+}
+
 // Emit one Fast::Vertex sub-resource directly into the current archive.
 // Mirrors the binary format ResourceFactoryBinaryVertexV0::ReadResource expects:
 //   <0x40-byte OTR header (Vertex, version 0)>
@@ -203,15 +247,18 @@ ExportResult SSB64::RelocBinaryExporter::Export(std::ostream& write,
     for (const auto& sub : reloc->mSubResources) {
         if (sub.Offset + sub.Size > reloc->mDecompressedData.size()) continue;
         std::string archivePath = (*replacement) + "/" + sub.Path;
+        const uint8_t* subData = reloc->mDecompressedData.data() + sub.Offset;
         switch (sub.Kind) {
-        case SSB64::SubResourceKind::Vertex: {
-            uint32_t numVtx = sub.Size / 16;
-            WriteVertexSubResource(archivePath,
-                                    reloc->mDecompressedData.data() + sub.Offset,
-                                    numVtx);
+        case SSB64::SubResourceKind::Vertex:
+            WriteVertexSubResource(archivePath, subData, sub.Size / 16);
             break;
-        }
-        // Future: TextureBytes, TextureU16, DisplayList, Matrix
+        case SSB64::SubResourceKind::TextureBytes:
+            WriteTextureSubResource(archivePath, subData, sub.Size, /*isU16=*/false);
+            break;
+        case SSB64::SubResourceKind::TextureU16:
+            WriteTextureSubResource(archivePath, subData, sub.Size, /*isU16=*/true);
+            break;
+        // Future: DisplayList, Matrix
         }
     }
 
@@ -340,26 +387,57 @@ SSB64::RelocFactory::parse(std::vector<uint8_t>& buffer, YAML::Node& node) {
         }
     }
 
-    // --- Phase 1a: carve Vertex sub-resources from canonical extents ---
-    // Pass-2 (segment-0x0E DL refs) and the chain-walker both already pushed
-    // Vertex extents during the byteswap passes. Dedupe by start offset (a
-    // single vertex array can be referenced from multiple G_VTX cmds), pick
+    // --- Phase 1a/1b: carve sub-resources from canonical extents ---
+    // Pass-2 (segment-0x0E DL refs) and the chain-walker both pushed Vertex
+    // and Texture extents during the byteswap passes. Dedupe by start offset
+    // (a single array / texture can be referenced from multiple cmds), pick
     // the largest size for each unique start, and assign sequential paths.
     std::vector<SSB64::SubResourceRegion> subResources;
     if (!canonicalExtents.empty()) {
+        // Phase 1a — Vtx
         std::map<uint32_t, uint32_t> uniqueVtx; // offset -> max size
         for (const auto& e : canonicalExtents) {
             if (e.type != SSB64::CanonicalExtentType::Vertex) continue;
             auto& slot = uniqueVtx[e.offset];
             if (e.size > slot) slot = e.size;
         }
-        size_t idx = 0;
+        size_t vtxIdx = 0;
         for (const auto& kv : uniqueVtx) {
             SSB64::SubResourceRegion sub;
             sub.Offset = kv.first;
             sub.Size = kv.second;
             sub.Kind = SSB64::SubResourceKind::Vertex;
-            sub.Path = "vtx_" + std::to_string(idx++);
+            sub.Path = "vtx_" + std::to_string(vtxIdx++);
+            subResources.push_back(sub);
+        }
+
+        // Phase 1b — Textures (TextureBytes for 4b/8b/32b, TextureU16 for
+        // 16b / palette). If both kinds collide on the same offset (rare —
+        // would mean the same address served as two different texture
+        // formats across different SETTIMG/LOADBLOCK pairs), the larger
+        // extent wins on size and the most recent kind wins. Phase 1c will
+        // disambiguate from real cmd context.
+        struct TexExt { uint32_t size; SSB64::CanonicalExtentType type; };
+        std::map<uint32_t, TexExt> uniqueTex;
+        for (const auto& e : canonicalExtents) {
+            if (e.type != SSB64::CanonicalExtentType::TextureBytes &&
+                e.type != SSB64::CanonicalExtentType::TextureU16) {
+                continue;
+            }
+            auto it = uniqueTex.find(e.offset);
+            if (it == uniqueTex.end() || e.size > it->second.size) {
+                uniqueTex[e.offset] = {e.size, e.type};
+            }
+        }
+        size_t texIdx = 0;
+        for (const auto& kv : uniqueTex) {
+            SSB64::SubResourceRegion sub;
+            sub.Offset = kv.first;
+            sub.Size = kv.second.size;
+            sub.Kind = (kv.second.type == SSB64::CanonicalExtentType::TextureU16)
+                ? SSB64::SubResourceKind::TextureU16
+                : SSB64::SubResourceKind::TextureBytes;
+            sub.Path = "tex_" + std::to_string(texIdx++);
             subResources.push_back(sub);
         }
     }
