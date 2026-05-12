@@ -8,7 +8,8 @@ namespace SSB64 {
 
 // ROM layout constants for the US NTSC v1.0 ROM
 static constexpr uint32_t RELOC_TABLE_ROM_ADDR   = 0x001AC870;
-static constexpr uint32_t RELOC_FILE_COUNT        = 2132;
+//static constexpr uint32_t RELOC_FILE_COUNT        = 2132;
+static constexpr uint32_t RELOC_FILE_COUNT        = 5455;
 static constexpr uint32_t RELOC_TABLE_ENTRY_SIZE  = 12;
 static constexpr uint32_t RELOC_TABLE_SIZE        = (RELOC_FILE_COUNT + 1) * RELOC_TABLE_ENTRY_SIZE;
 static constexpr uint32_t RELOC_DATA_START        = RELOC_TABLE_ROM_ADDR + RELOC_TABLE_SIZE;
